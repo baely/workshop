@@ -814,7 +814,7 @@ describe('runner', () => {
         forgetRates();
       });
 
-      it('holds new launches at the line, except a ticket you let past your limits, but lets a running agent carry on within 2 points over it', async () => {
+      it('holds new launches at the line, except a ticket you let past your limits', () => {
         const c = ceiling();
         expect(c).toBeGreaterThan(70); // about a day before the reset
         expect(c).toBeLessThan(97);
@@ -823,25 +823,28 @@ describe('runner', () => {
         expect(gate(true)).toBeNull();
         setBurndown(ids.model, false);
         expect(gate()).toBeNull();
-        setBurndown(ids.model, true);
-        const { env, state } = killable([rateWeek(round(c + 1)), toolUse('a'), toolResult('a'), DONE]);
+      });
+
+      it('lets a running agent carry on however far over the line, up to the weekly limit you set', async () => {
+        const c = ceiling();
+        week(round(c + 3));
+        const { env, state } = killable([rateWeek(round(c + 3)), toolUse('a'), toolResult('a'), DONE]);
         fake.env = env;
         expect((await settle(go())).status).toBe('succeeded');
         expect(state.killedAt).toBe(-1);
       });
 
-      it('pauses a running agent more than 2 points over the line, and resumes it once usage is back under the line', async () => {
+      it('still pauses a running agent over the 5-hour limit, and resumes it after that resets even though usage is over the line', async () => {
         const c = ceiling();
-        const { env, state } = killable([rateWeek(round(c + 3)), toolUse('a'), toolResult('a'), DONE]);
+        const over = line({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', unifiedWindows: { five_hour: { utilization: 0.75, resetsAt: resetsAt() }, seven_day: { utilization: (c + 3) / 100, resetsAt: W / 1000 } } } });
+        const { env, state } = killable([over, toolUse('a'), toolResult('a'), DONE]);
         fake.env = env;
         const id = go();
         expect(await settle(id)).toMatchObject({ status: 'paused', pause_reason: 'threshold' });
         expect(state.killedAt).toBe(3);
         fake.env = new FakeEnv({ prepare: ['ok'], run: [DONE], publish: [line({ before: '', after: 'def5678', ahead: 1 })] });
-        week(round(c + 1)); // within the grace, but a paused run resumes only under the line
-        resumePaused(getSettings(), Date.now());
-        expect(getRun(id)!.status).toBe('paused');
-        week(round(c - 1));
+        week(round(c + 3)); // the 5-hour window is back at 10%
+        expect(gate()).toMatch(/over the burndown ceiling/);
         resumePaused(getSettings(), Date.now());
         await vi.waitFor(() => expect(getRun(id)?.status).toBe('succeeded'), { timeout: 2000 });
       });
