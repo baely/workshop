@@ -1926,6 +1926,33 @@ describe('breaking large tickets down', () => {
     expect(buildQueue().find((c) => c.ticket.id === 1)).toBeUndefined();
   });
 
+  it('works on a large ticket whole when breaking tickets down is switched off', async () => {
+    saveSettings({ splitTickets: false });
+    try {
+      setLabels(label.nominated);
+      fake.env = split();
+      const refused = await settle(go('classifier'));
+      expect(fake.env.spec('run')!.files!['.workshop/prompt.md']).toContain('Do not return "split" for this ticket.');
+      expect(refused).toMatchObject({ status: 'failed', error: expect.stringContaining("can't be split") });
+      expect(fake.tickets.createTicket).not.toHaveBeenCalled();
+
+      run('DELETE FROM runs');
+      setLabels(label.nominated);
+      fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ decision: 'accept', size: 'xl', reason: 'x' })] });
+      expect((await settle(go('classifier'))).status).toBe('succeeded');
+      expect(labels()).toContain(label.size('xl'));
+
+      // And an agent that runs out of turns on it fails like any other: nothing sends it back to be split.
+      run('DELETE FROM runs');
+      setLabels(label.size('xl'), label.stage('implement'));
+      fake.env = outOfTurns();
+      await settle(go());
+      expect(labels()).not.toContain(label.tooBig);
+    } finally {
+      saveSettings({ splitTickets: true });
+    }
+  });
+
   it("doesn't nominate the parts of a ticket that wasn't, or open one twice when publishing is retried", async () => {
     setLabels();
     fake.env = split();

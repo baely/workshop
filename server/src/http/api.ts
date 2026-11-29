@@ -158,6 +158,10 @@ apiRouter.put('/settings', (req, res) => {
   }
   if (b.retentionDays !== undefined) patch.retentionDays = int(b.retentionDays, 'Retention', 1, 365);
   if (b.raiseAlertPerHour !== undefined) patch.raiseAlertPerHour = int(b.raiseAlertPerHour, 'Alert limit for opened tickets', 1, 1000);
+  if (b.splitTickets !== undefined) {
+    check(typeof b.splitTickets === 'boolean', 'Say whether to break large tickets down.');
+    patch.splitTickets = b.splitTickets;
+  }
   if (b.authors !== undefined) {
     check(Array.isArray(b.authors) && b.authors.every((a: unknown) => typeof a === 'string'), 'Authors must be a list of GitHub usernames.');
     const authors = [...new Set<string>(b.authors.map((a: string) => a.trim().replace(/^@/, '')).filter(Boolean))];
