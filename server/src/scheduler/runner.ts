@@ -67,9 +67,9 @@ class HostUnreachable extends Error {}
 /** The agent used up its turns or its time without finishing. */
 class LimitReached extends Error {}
 
-/** Whether the Classifier may break this ticket into smaller ones, and whether it has to. */
+/** Whether the Classifier may break this ticket into smaller ones, and whether it has to. Never, with the setting off. */
 function splitRule(t: TicketRow, mode: 'normal' | 'delta'): SplitRule {
-  const allowed = mode === 'normal' && !t.pr_number && splitDepth(t) < MAX_SPLIT_DEPTH;
+  const allowed = getSettings().splitTickets && mode === 'normal' && !t.pr_number && splitDepth(t) < MAX_SPLIT_DEPTH;
   return { allowed, required: allowed && labelsOf(t).includes(label.tooBig) };
 }
 

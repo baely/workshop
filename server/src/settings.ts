@@ -17,6 +17,7 @@ export const DEFAULT_SETTINGS: Settings = {
   ticketOrder: 'updated-asc',
   retentionDays: 30,
   raiseAlertPerHour: 10,
+  splitTickets: true,
 };
 
 export function getSettings(): Settings {

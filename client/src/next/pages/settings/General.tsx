@@ -128,6 +128,10 @@ export function General() {
           </Field>
           <NumberField label="Check for changes every (minutes)" value={draft.pollMinutes} min={1} max={60} onChange={(n) => set({ pollMinutes: n })} />
           <NumberField label="Alert when agents open more tickets per hour than" value={draft.raiseAlertPerHour} min={1} max={1000} onChange={(n) => set({ raiseAlertPerHour: n })} />
+          <label className="check" title="A ticket the Classifier would size L or XL is opened as several smaller tickets instead. Off: every ticket is worked on whole; tickets already broken down carry on.">
+            <input type="checkbox" checked={draft.splitTickets} onChange={(e) => set({ splitTickets: e.target.checked })} />
+            Break large tickets into smaller ones
+          </label>
           <NumberField label="Keep run history for (days)" hint="Finished runs are removed after this, and screenshots when the ticket finishes." value={draft.retentionDays} min={1} max={365} onChange={(n) => set({ retentionDays: n })} />
         </div>
       </Panel>
