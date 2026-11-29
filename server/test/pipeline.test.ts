@@ -29,7 +29,7 @@ const { sweepMedia } = await import('../src/media.ts');
 const { checkRaiseRate, connectionPaused, drive, isDriving, launch, onRunSettled, PAUSE_GRACE_MS, requestPause, RESULT_GRACE_MS, RESULT_TASKS_GRACE_MS, resume, stopRun } = await import('../src/scheduler/runner.ts');
 const { allocate, allocatePass, buildQueue, cancelKicks, forgetProbe, hostLoads, hostViews, kick, launchNow, mergeApproved, probeAllowance, probeIdle, queueView, reattachRuns, refreshNow, resetSyncProgress, resumeNow, resumePaused, settleManual, syncProgress, syncSoon, tick } = await import('../src/scheduler/loop.ts');
 const { setBypassLimits, setPrioritised, setPush, getTicket, ticketView, getRepo, partsOf, priorityGraph } = await import('../src/tickets.ts');
-const { checkingBlockers, syncRepo, HELD_CHECKS_PER_SYNC, LINK_BACKFILL_PER_SYNC } = await import('../src/scheduler/sync.ts');
+const { checkingBlockers, closeFinishedSplits, syncRepo, HELD_CHECKS_PER_SYNC, LINK_BACKFILL_PER_SYNC } = await import('../src/scheduler/sync.ts');
 const { pushMessage } = await import('../src/scheduler/merge.ts');
 const { getSettings, saveSettings } = await import('../src/settings.ts');
 const { label } = await import('../src/workflow/labels.ts');
@@ -2012,6 +2012,33 @@ describe('breaking large tickets down', () => {
     await drive('slow');
     expect(getRun('slow')).toMatchObject({ status: 'failed', error: 'Stopped after the 1-minute time limit.' });
     expect(labels()).toEqual([label.size('l'), label.tooBig]);
+  });
+
+  it('closes the ticket once every part is closed, and not before', async () => {
+    const two = JSON.stringify([{ index: 0, number: 41, url: 'u', title: 'a' }, { index: 1, number: 42, url: 'u', title: 'b' }]);
+    run('UPDATE tickets SET labels = ?, parts = ? WHERE id = 1', JSON.stringify([label.skip, label.split]), two);
+    run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 41, 'a', '', 'u', 'me', 'closed', '[]', '2026-10-13T00:00:00Z'), (1, 42, 'b', '', 'u', 'me', 'open', '[]', '2026-10-13T00:00:00Z')");
+    try {
+      fake.tickets.close.mockClear();
+      await closeFinishedSplits(getRepo(1)!);
+      expect(fake.tickets.close).not.toHaveBeenCalled();
+      expect(getTicket(1)!.state).toBe('open');
+
+      run("UPDATE tickets SET state = 'closed' WHERE number = 42");
+      await closeFinishedSplits(getRepo(1)!);
+      expect(fake.tickets.close.mock.calls.map((c: any[]) => c[1])).toEqual([3]);
+      expect(getTicket(1)!.state).toBe('closed');
+      expect(fake.tickets.comment.mock.calls.at(-1)![2]).toBe('Every ticket this one was broken into is closed (#41, #42), so Workshop closed it.');
+
+      // Without the split label (you took it off to keep the ticket), it is left alone.
+      run("UPDATE tickets SET state = 'open', labels = '[]' WHERE id = 1");
+      fake.tickets.close.mockClear();
+      await closeFinishedSplits(getRepo(1)!);
+      expect(fake.tickets.close).not.toHaveBeenCalled();
+    } finally {
+      run('DELETE FROM tickets WHERE number IN (41, 42)');
+      run("UPDATE tickets SET state = 'open' WHERE id = 1");
+    }
   });
 
   it('leaves a part of a part, and a ticket with a pull request, to fail as usual', async () => {
