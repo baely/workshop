@@ -439,6 +439,12 @@ function moveTarget(r: RunRow, s: Settings, now: number) {
 /** You let this run's ticket past your subscription limits. */
 const bypassesLimits = (r: RunRow) => Boolean(getTicket(r.ticket_id)?.bypass_limits);
 
+/** Why a paused run can't carry on. Work under way isn't held by the weekly burndown line, only by the limits you set and Claude's own. */
+function continueBlock(r: RunRow, connectionId: number, s: Settings, now: number) {
+  const a = allowanceOf(connectionId);
+  return allowanceBlock({ ...a, burndown: { ...a.burndown, enabled: false } }, s, now, bypassesLimits(r));
+}
+
 /** Subscription runs only: the connection the run is on is paused. */
 const onPausedSubscription = (r: RunRow) => r.billing === 'subscription' && Boolean(getConnection(r.model_connection_id)?.paused);
 
@@ -464,7 +470,7 @@ export function resumePaused(s: Settings, now: number) {
     // A threshold pause also ends early when you raise that subscription's limits: allowanceBlock below decides.
     if (r.pause_reason !== 'threshold' && r.resets_at && r.resets_at > now) continue;
     if (r.billing === 'subscription' && r.model_connection_id) {
-      const block = allowanceBlock(allowanceOf(r.model_connection_id), s, now, bypassesLimits(r));
+      const block = continueBlock(r, r.model_connection_id, s, now);
       if (block === 'Checking allowance') void probeAllowance(r.model_connection_id).catch(() => {});
       if (block) continue;
     }
@@ -559,7 +565,7 @@ export function resumeNow(runId: string) {
   }
   const connectionId = getRun(runId)!.model_connection_id;
   if (r.billing === 'subscription' && connectionId) {
-    const block = allowanceBlock(allowanceOf(connectionId), s, now, bypassesLimits(r));
+    const block = continueBlock(r, connectionId, s, now);
     if (block === 'Checking allowance') void probeAllowance(connectionId).catch(() => {});
     check(!block, `Can't resume yet: ${block}.`, 409);
   }

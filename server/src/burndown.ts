@@ -10,8 +10,6 @@ export const WEEK_HOURS = 168;
 export const CATCH_UP_SHARE = 0.75;
 /** The line keeps room for this many times your usual own use until the reset. */
 export const USER_SAFETY = 1.5;
-/** Running agents pause only this many points over the line, so they don't stop and start as it moves. */
-export const RUN_GRACE_PCT = 2;
 /** Your own use before Workshop has measured it, in weekly points an hour (about 25% a week), and how many hours of readings it weighs as. */
 export const PRIOR_OTHER_PER_HOUR = 0.15;
 export const PRIOR_HOURS = 24;
@@ -140,12 +138,6 @@ export function burndownCeiling(o: {
   const raw = Math.min(raised, userCap);
   const bound: BurndownBound = raw >= target ? 'target' : userCap < raised ? 'userCap' : catchUp > linear ? 'catchUp' : 'linear';
   return { ceiling: Math.min(target, Math.max(0, raw)), bound, target, duty };
-}
-
-/** The line a weekly reading is judged against, or null when the burndown is off or has no reading. Running agents get the grace. */
-export function burndownLine(b: Pick<Burndown, 'enabled' | 'ceiling'> | undefined, running = false): number | null {
-  if (!b?.enabled || b.ceiling === null) return null;
-  return b.ceiling + (running ? RUN_GRACE_PCT : 0);
 }
 
 /** The weekly limit to size and project a whole week against: the set limit, or the burndown's target when that's lower. */

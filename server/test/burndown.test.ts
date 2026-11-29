@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Settings } from '../src/api-types.ts';
-import { allowedHours, burndownCeiling, burndownLine, heldHours, learnRates, nextMargin, PRIOR_OTHER_PER_HOUR, weeklyTarget, type Rates, type Reading } from '../src/burndown.ts';
+import { allowedHours, burndownCeiling, heldHours, learnRates, nextMargin, PRIOR_OTHER_PER_HOUR, weeklyTarget, type Rates, type Reading } from '../src/burndown.ts';
 import { DEFAULT_SETTINGS } from '../src/settings.ts';
 
 const H = 3600_000;
@@ -68,12 +68,8 @@ describe('burndownCeiling', () => {
   });
 });
 
-describe('burndownLine and weeklyTarget', () => {
-  it('gives the line only when on, with the grace for running agents', () => {
-    expect(burndownLine({ enabled: true, ceiling: 40 })).toBe(40);
-    expect(burndownLine({ enabled: true, ceiling: 40 }, true)).toBe(42);
-    expect(burndownLine({ enabled: false, ceiling: 40 })).toBeNull();
-    expect(burndownLine({ enabled: true, ceiling: null })).toBeNull();
+describe('weeklyTarget', () => {
+  it('is the lower of the set limit and the burndown target when on', () => {
     expect(weeklyTarget(100, { enabled: true, target: 97 })).toBe(97);
     expect(weeklyTarget(80, { enabled: true, target: 97 })).toBe(80);
     expect(weeklyTarget(100, { enabled: false, target: 97 })).toBe(100);
