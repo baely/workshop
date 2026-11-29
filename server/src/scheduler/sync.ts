@@ -9,6 +9,7 @@ import {
   getTicket,
   isAllowedAuthor,
   labelsOf,
+  partsOf,
   linkCount,
   linkRef,
   priorityGraph,
@@ -43,6 +44,7 @@ export async function syncRepo(repo: RepoRow) {
   const checking: number[] = [];
   try {
     await storeChanged(repo, changed, checking);
+    await closeFinishedSplits(repo);
     const complete = await syncBlockers(repo, changed);
     await syncReviews(repo);
     if (complete) run('UPDATE repos SET synced_at = ? WHERE id = ?', started, repo.id);
@@ -97,6 +99,31 @@ async function storeChanged(repo: RepoRow, changed: RemoteTicket[], checking: nu
         // The row is already closed, so this isn't retried; the alert says what to tidy by hand.
         raiseAlert('warning', 'close-cleanup', `Couldn't tidy up after ${repo.full_name}#${t.number} was closed: ${(err as Error).message}`, `ticket:${existing.id}`);
       }
+    }
+  }
+}
+
+/**
+ * A ticket Workshop broke into smaller ones is finished when every one of them is closed: Workshop then closes it,
+ * so tickets that wait for it are released. Before the blockers are read, so they are released in the same sync.
+ * A part that was itself broken down closes the same way first, and its parent on a later sync.
+ */
+export async function closeFinishedSplits(repo: RepoRow) {
+  const parents = all<TicketRow>("SELECT * FROM tickets WHERE repo_id = ? AND state = 'open' AND parts IS NOT NULL AND parts != '[]'", repo.id);
+  for (const t of parents) {
+    if (!labelsOf(t).includes(label.split)) continue; // still being opened, or you took the label off to keep it
+    const parts = partsOf(t);
+    const closed = parts.filter((p) => one<{ state: string }>('SELECT state FROM tickets WHERE repo_id = ? AND number = ?', repo.id, p.number)?.state === 'closed');
+    if (!parts.length || closed.length !== parts.length) continue;
+    try {
+      const source = sourceFor(repo);
+      await source.close(repoRef(repo), t.number);
+      run("UPDATE tickets SET state = 'closed' WHERE id = ?", t.id);
+      deleteMedia(t.id);
+      publish('tickets');
+      await source.comment(repoRef(repo), t.number, `Every ticket this one was broken into is closed (${parts.map((p) => `#${p.number}`).join(', ')}), so Workshop closed it.`);
+    } catch (err) {
+      raiseAlert('warning', 'split-close', `Couldn't close ${repo.full_name}#${t.number} after its parts were finished: ${(err as Error).message}`, `ticket:${t.id}`);
     }
   }
 }
