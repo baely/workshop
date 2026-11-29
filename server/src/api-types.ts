@@ -246,6 +246,10 @@ export interface RunView {
   summary: string | null;
   /** The latest thing a running agent did, e.g. "Bash: npm test". */
   activity: string | null;
+  /** What a running agent is working on, in a sentence a small model wrote from its latest steps; null until one is written. */
+  doing: string | null;
+  /** When that sentence was written (epoch ms). */
+  doingAt: number | null;
   error: string | null;
   inputTokens: number | null;
   outputTokens: number | null;

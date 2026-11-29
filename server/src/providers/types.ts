@@ -177,6 +177,8 @@ export interface HostSpecs {
 
 export interface StepSpec {
   image: string;
+  /** Replaces the image's entrypoint, for a step that isn't one of the agent image's own. */
+  entrypoint?: string[];
   cmd: string[];
   env: Record<string, string>;
   /** Files written into the container before it starts (path → content). Names ending in "/" are folders. */

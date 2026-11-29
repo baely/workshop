@@ -148,6 +148,7 @@ export function Ticket() {
                     {clock(r.startedAt)} · {duration(r.startedAt, r.endedAt ?? now)} · {r.model.replace(/^claude-/, '')}
                   </span>
                 </div>
+                {r.doing && <span className="small">{r.doing}</span>}
                 {r.activity && <span className="mono muted truncate">{r.activity}</span>}
                 {r.summary && <Markdown text={r.summary} />}
                 {r.error && <span className="error-text wrap">{r.error}</span>}

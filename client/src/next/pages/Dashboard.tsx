@@ -33,6 +33,7 @@ function RunRow({ run, now }: { run: RunView; now: number }) {
           </Link>
           <span className="truncate">{run.ticketTitle}</span>
         </div>
+        {run.status === 'running' && run.doing && <div className="small">{run.doing}</div>}
         {run.status === 'running' && run.activity ? <div className="mono muted truncate">{run.activity}</div> : (note || run.status !== 'running') && <div className="small muted">{note ?? status.label}</div>}
       </div>
       <div className="item-side small muted">

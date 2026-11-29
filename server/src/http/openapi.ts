@@ -175,6 +175,8 @@ const schemas: Record<string, Schema> = {
     step: nullable(str),
     summary: nullable(str),
     activity: nullable(str),
+    doing: nullable(str),
+    doingAt: nullable(int),
     error: nullable(str),
     inputTokens: nullable(int),
     outputTokens: nullable(int),

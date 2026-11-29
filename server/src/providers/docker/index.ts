@@ -210,6 +210,7 @@ export class DockerEnvironment implements Environment {
   async start(spec: StepSpec) {
     const container = await this.docker.createContainer({
       Image: spec.image,
+      Entrypoint: spec.entrypoint,
       Cmd: spec.cmd,
       Env: Object.entries(spec.env).map(([k, v]) => `${k}=${v}`),
       Labels: spec.labels,
