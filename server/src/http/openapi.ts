@@ -37,6 +37,7 @@ const schemas: Record<string, Schema> = {
     authors: array(str),
     retentionDays: int,
     raiseAlertPerHour: int,
+    splitTickets: bool,
   }),
   Limits: object({ fiveHour: num, weekly: num }),
   UsageWindow: object({ pct: num, resetsAt: nullable(int) }),

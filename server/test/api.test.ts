@@ -104,6 +104,9 @@ describe('authenticated API', () => {
     const ok = await request(app).put('/api/settings').set('cookie', cookie).send({ raiseAlertPerHour: 25 });
     expect(ok.body.raiseAlertPerHour).toBe(25);
     expect((await request(app).get('/api/settings').set('cookie', cookie)).body.raiseAlertPerHour).toBe(25);
+    expect(ok.body.splitTickets).toBe(true);
+    expect((await request(app).put('/api/settings').set('cookie', cookie).send({ splitTickets: 'no' })).status).toBe(400);
+    expect((await request(app).put('/api/settings').set('cookie', cookie).send({ splitTickets: false })).body.splitTickets).toBe(false);
   });
 
   it('treats a prompt equal to the default as not customised', async () => {

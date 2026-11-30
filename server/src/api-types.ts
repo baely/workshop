@@ -24,6 +24,8 @@ export interface Settings {
   retentionDays: number;
   /** An alert shows when agents open more tickets than this in one repository in an hour. */
   raiseAlertPerHour: number;
+  /** Whether the Classifier breaks a ticket it would size L or XL into smaller tickets. Off: every ticket is worked on whole. */
+  splitTickets: boolean;
 }
 
 export type ConnectionKind = 'vcs' | 'tickets' | 'environment' | 'model';
