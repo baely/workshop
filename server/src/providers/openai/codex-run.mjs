@@ -101,13 +101,23 @@ const usageOf = (u) => ({
   output_tokens: u.output_tokens ?? 0,
 });
 
-/** What the tokens would cost at the API list prices Workshop was given, in US dollars; undefined without prices. */
+/** What the tokens would cost at the model's API list price (input, cached input, output per million), in US dollars; undefined without one. */
 export function listCost(u, env = process.env) {
-  const rate = (name) => Number(env[name]);
-  if (![rate('CODEX_PRICE_INPUT'), rate('CODEX_PRICE_CACHED'), rate('CODEX_PRICE_OUTPUT')].every(Number.isFinite)) return undefined;
+  let price;
+  try {
+    price = JSON.parse(env.CODEX_PRICES ?? '{}')[env.MODEL];
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(price) || price.length !== 3 || !price.every(Number.isFinite)) return undefined;
   const cached = u.cached_input_tokens ?? 0;
-  const usd = (Math.max(0, (u.input_tokens ?? 0) - cached) * rate('CODEX_PRICE_INPUT') + cached * rate('CODEX_PRICE_CACHED') + (u.output_tokens ?? 0) * rate('CODEX_PRICE_OUTPUT')) / 1e6;
+  const usd = (Math.max(0, (u.input_tokens ?? 0) - cached) * price[0] + cached * price[1] + (u.output_tokens ?? 0) * price[2]) / 1e6;
   return Math.round(usd * 1e4) / 1e4;
+}
+
+/** The agent's own effort where Codex has one of that name, and the connection's otherwise. */
+export function effortOf(env = process.env) {
+  return (env.CODEX_EFFORTS ?? '').split(',').includes(env.EFFORT) ? env.EFFORT : env.CODEX_EFFORT || '';
 }
 
 /** One Codex item as Claude Code's assistant and user messages. `n` numbers the messages. */
@@ -148,7 +158,7 @@ async function run() {
   const prompt = resume ? `Continue the task from where you stopped. When it's finished, return the structured result. ${closing}` : `${read('system.md')}\n\n${read('prompt.md')}\n\n${closing}`;
   const args = ['exec', ...(resume ? ['resume', resume] : []), '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', '--output-schema', '/tmp/schema.json', '-o', '/tmp/last.txt'];
   if (process.env.MODEL) args.push('-m', process.env.MODEL);
-  if (process.env.EFFORT) args.push('-c', `model_reasoning_effort="${process.env.EFFORT}"`);
+  if (effortOf()) args.push('-c', `model_reasoning_effort="${effortOf()}"`);
   args.push('-');
   const child = spawn(CODEX, args, { stdio: ['pipe', 'pipe', 'pipe'] });
   child.stdin.end(prompt);

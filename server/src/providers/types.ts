@@ -256,6 +256,6 @@ export interface ModelProvider {
   limit?(): number;
   /** The agents whose runs it takes whenever it is free, whatever model they are set to. */
   roles?(): AgentName[];
-  /** The model those runs use. */
-  model?(): string;
+  /** The model such a run uses, given the agent's own. */
+  model?(own?: string | null): string;
 }

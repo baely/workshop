@@ -609,7 +609,7 @@ function sideLanes(s: Settings, now: number) {
       const provider = modelsOf(c);
       const block = allowanceBlock(allowanceOf(c.id), s, now);
       const busy = unfinishedOn(c.id) >= provider.limit!();
-      return { id: c.id, roles: provider.roles!(), model: provider.model!(), free: !busy && !block, stale: !busy && block === 'Checking allowance' };
+      return { id: c.id, roles: provider.roles!(), model: (own: string | null) => provider.model!(own), free: !busy && !block, stale: !busy && block === 'Checking allowance' };
     });
 }
 
@@ -659,7 +659,7 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
     const lane = blockedBy ? undefined : lanes.find((l) => l.free && l.roles.includes(agent));
     if (lane) {
       useConnection = getConnection(lane.id);
-      model = lane.model;
+      model = lane.model(cls.model);
       billing = 'subscription';
     }
     // API-billed agents use their connection's key, paused or not: pausing only manages subscriptions.

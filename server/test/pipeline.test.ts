@@ -5245,7 +5245,7 @@ describe('a side lane (Codex on a ChatGPT plan)', () => {
     saveSettings({ mode: 'always' });
     updateAgent('code-review', { model: 'claude-sonnet-5-5', modelConnectionId: ids.model });
     recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
-    codex = createConnection('model', 'openai', 'Codex', { model: 'gpt-test', roles: 'code-review' }, {});
+    codex = createConnection('model', 'openai', 'Codex', { standard: 'gpt-test', roles: 'code-review' }, {});
     setConnectionStatus(codex, 'ok');
     fake.modelsFor = (c: any) => (c?.id === codex ? new CodexProvider(c.config) : undefined);
     setLabels(label.size('m'), label.stage('code-review'));
@@ -5295,7 +5295,8 @@ describe('a side lane (Codex on a ChatGPT plan)', () => {
     expect(spec.entrypoint).toEqual(['bash', '-c']);
     expect(spec.cmd[0]).toContain('node /tmp/codex-run.mjs');
     expect(spec.mounts).toEqual([{ volume: 'workshop-codex-home', target: '/codex' }]);
-    expect(spec.env).toMatchObject({ MODEL: 'gpt-test', CODEX_HOME: '/codex', CODEX_EFFORT: 'high', CODEX_PRICE_INPUT: '2', CODEX_PRICE_CACHED: '0.2', CODEX_PRICE_OUTPUT: '10' });
+    expect(spec.env).toMatchObject({ MODEL: 'gpt-test', CODEX_HOME: '/codex', CODEX_EFFORT: 'high' });
+    expect(JSON.parse(spec.env.CODEX_PRICES)['gpt-6.2-sol']).toEqual([2, 0.2, 10]);
     expect(spec.env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
     expect(spec.files!['.workshop/prompt.md']).toBeTruthy();
   });

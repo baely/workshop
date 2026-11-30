@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error a plain script that also runs inside the agent container
-import { dropNulls, listCost, strictSchema } from '../src/providers/openai/codex-run.mjs';
+import { dropNulls, effortOf, listCost, strictSchema } from '../src/providers/openai/codex-run.mjs';
+import { CodexProvider } from '../src/providers/openai/index.ts';
 import { schemaFor } from '../src/workflow/schemas.ts';
 
 describe('the Codex adapter', () => {
@@ -31,10 +32,26 @@ describe('the Codex adapter', () => {
     }
   });
 
-  it('prices a run at the list prices it is given: cached input at its own rate, and nothing without prices', () => {
-    const prices = { CODEX_PRICE_INPUT: '2', CODEX_PRICE_CACHED: '0.2', CODEX_PRICE_OUTPUT: '10' };
-    expect(listCost({ input_tokens: 4_767_080, cached_input_tokens: 4_624_512, output_tokens: 18_907 }, prices)).toBeCloseTo(1.3991, 4);
-    expect(listCost({ input_tokens: 10, output_tokens: 10 }, {})).toBeUndefined();
+  it("prices a run at its model's list price: cached input at its own rate, and nothing for a model without one", () => {
+    const env = { MODEL: 'gpt-6.2-sol', CODEX_PRICES: JSON.stringify(new CodexProvider({}).prices()) };
+    expect(listCost({ input_tokens: 4_767_080, cached_input_tokens: 4_624_512, output_tokens: 18_907 }, env)).toBeCloseTo(1.3991, 4);
+    expect(listCost({ input_tokens: 10, output_tokens: 10 }, { ...env, MODEL: 'gpt-unknown' })).toBeUndefined();
+    expect(new CodexProvider({ prices: 'gpt-unknown=1/0.5/2, bad=1/2' }).prices()).toMatchObject({ 'gpt-unknown': [1, 0.5, 2], 'gpt-6.2-sol': [2, 0.2, 10] });
+  });
+
+  it("uses the Codex model of the agent's own class, and the agent's effort where Codex has it", () => {
+    const codex = new CodexProvider({});
+    expect(codex.model('claude-haiku-5-5')).toBe('gpt-6-luna');
+    expect(codex.model('claude-sonnet-5-5')).toBe('gpt-6.2-sol');
+    expect(codex.model('claude-opus-5-5[1m]')).toBe('gpt-6.2-astra');
+    expect(codex.model('claude-fable-5-2')).toBe('gpt-6.2-astra');
+    expect(codex.model(null)).toBe('gpt-6.2-sol');
+    expect(new CodexProvider({ large: 'gpt-6.2-sol' }).model('claude-opus-5-5')).toBe('gpt-6.2-sol');
+    expect(codex.models().map((m) => m.id)).toEqual(['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna']);
+    const env = codex.launchEnv();
+    expect(effortOf({ ...env, EFFORT: 'xhigh' })).toBe('xhigh');
+    expect(effortOf({ ...env, EFFORT: 'ludicrous' })).toBe('high');
+    expect(effortOf({ ...env, EFFORT: '' })).toBe('high');
   });
 
   it('drops the nulls from a result', () => {
