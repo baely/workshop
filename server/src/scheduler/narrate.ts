@@ -4,19 +4,20 @@ import { publish } from '../events.ts';
 import { readClaudeLine, type ClaudeRun } from '../providers/anthropic/index.ts';
 import { environmentOf, getConnection, listConnections, modelsOf } from '../providers/index.ts';
 import { doing, readLog } from '../runs.ts';
-import { getSettings, getValue } from '../settings.ts';
+import { getSettings } from '../settings.ts';
 import type { AgentName, Billing } from '../api-types.ts';
 import { AGENT_INFO } from '../workflow/prompts.ts';
 
 /**
  * A small model reads what each running agent did lately and says, in a sentence, what it is working on: the
- * activity line shows one command, which rarely tells you what the agent is trying to do. One short Claude Code
- * session covers every running agent, at most every NARRATE_EVERY_MS, and only when an agent has done something
- * since its last sentence. Off unless the `summaries` setting is on; the `narrate.model` value chooses another model.
+ * activity line shows one command, which rarely tells you what the agent is trying to do. The model is the
+ * smallest one of the connection the agent is running on (Haiku for a Claude run, the model set in place of Haiku
+ * for a Codex run), so a sentence is paid for by the plan its agent is on and needs no other connection. One short
+ * session per connection covers every agent running on it, at most every NARRATE_EVERY_MS, and only when an agent
+ * has done something since its last sentence. Off unless the `summaries` setting is on.
  */
 export const NARRATE_EVERY_MS = 2 * 60_000;
 const NARRATE_TIMEOUT_MS = 90_000;
-const DEFAULT_MODEL = 'claude-haiku-5-5';
 /** The latest steps of one agent that the model sees, and how much of each. */
 const STEPS = 30;
 const STEP_CHARS = 220;
@@ -127,45 +128,58 @@ export async function narrate(now = Date.now()) {
   busy = true;
   lastAt = now;
   try {
-    const prompt = narratePrompt(
-      batch.map(({ run, steps }) => ({
-        label: AGENT_INFO[run.agent].label,
-        ticket: `#${run.number} ${run.title}`,
-        minutes: Math.round((now - run.started_at) / 60_000),
-        before: doing.get(run.id)?.text,
-        steps,
-      })),
-    );
-    const said = parseNarration(await ask(batch[0]!.run, prompt));
+    // Each agent's sentence comes from the smallest model of the connection that agent is running on.
     let changed = false;
-    batch.forEach(({ run, lines }, i) => {
-      const text = said.get(i + 1);
-      if (!text) return;
-      seen.set(run.id, lines);
-      doing.set(run.id, { text, at: Date.now() });
-      changed = true;
-    });
+    await Promise.all(
+      [...byConnection(batch)].map(async ([connectionId, group]) => {
+        try {
+          const prompt = narratePrompt(
+            group.map(({ run, steps }) => ({
+              label: AGENT_INFO[run.agent].label,
+              ticket: `#${run.number} ${run.title}`,
+              minutes: Math.round((now - run.started_at) / 60_000),
+              before: doing.get(run.id)?.text,
+              steps,
+            })),
+          );
+          const said = parseNarration(await ask(connectionId, group[0]!.run.billing, prompt));
+          group.forEach(({ run, lines }, i) => {
+            const text = said.get(i + 1);
+            if (!text) return;
+            seen.set(run.id, lines);
+            doing.set(run.id, { text, at: Date.now() });
+            changed = true;
+          });
+        } catch (err) {
+          const name = connectionId === null ? 'no connection' : (getConnection(connectionId)?.name ?? `connection ${connectionId}`);
+          console.warn(`Couldn't summarise what the agents on ${name} are doing: ${(err as Error).message}`);
+        }
+      }),
+    );
     if (changed) publish('activity');
-  } catch (err) {
-    console.warn(`Couldn't summarise what the agents are doing: ${(err as Error).message}`);
   } finally {
     busy = false;
   }
 }
 
-/** One turn of the small model, through Claude Code on an agent host, with the credential of one of the runs. */
-export async function ask(run: Active, prompt: string): Promise<string> {
-  const conn = run.model_connection_id ? getConnection(run.model_connection_id) : undefined;
-  if (!conn) throw new Error('the Claude connection is gone');
+/** The runs by the model connection each is on, in the order given. */
+export function byConnection<T extends { run: { model_connection_id: number | null } }>(batch: T[]): Map<number | null, T[]> {
+  const groups = new Map<number | null, T[]>();
+  for (const item of batch) groups.set(item.run.model_connection_id, [...(groups.get(item.run.model_connection_id) ?? []), item]);
+  return groups;
+}
+
+/** One question to the smallest model of a connection, in a throwaway container on an agent host, with that connection's credential. */
+export async function ask(connectionId: number | null, billing: Billing, prompt: string): Promise<string> {
+  const conn = connectionId ? getConnection(connectionId) : undefined;
+  if (!conn) throw new Error('the model connection is gone');
   const hosts = listConnections('environment');
   const host = hosts.find((h) => h.status === 'ok');
   if (!host) throw new Error('no agent host is reachable');
   const env = environmentOf(host);
   const id = await env.start({
     image: config.agentImage,
-    entrypoint: ['bash', '-c'],
-    cmd: ['cd /tmp && exec claude -p --model "$MODEL" --system-prompt "$SYSTEM" --tools "" --max-turns 1 --output-format stream-json --verbose --no-session-persistence "$PROMPT"'],
-    env: { ...modelsOf(conn).launchEnv(run.billing), MODEL: getValue('narrate.model') || DEFAULT_MODEL, SYSTEM, PROMPT: prompt },
+    ...modelsOf(conn).ask(billing, SYSTEM, prompt),
     labels: { 'workshop.instance': config.instance, 'workshop.probe': 'narrate' },
     cpus: 1,
     memoryMb: 1024,
