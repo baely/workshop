@@ -5230,3 +5230,66 @@ describe('the weekly burndown', () => {
     });
   });
 });
+
+const { CodexProvider } = await import('../src/providers/openai/index.ts');
+
+describe('a side lane (Codex on a ChatGPT plan)', () => {
+  const setLabels = (...labels: string[]) => run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify(labels));
+  const fresh = (id: number) => recordProbe(id, null, { pct: 10, resetsAt: Date.now() + 86400_000 });
+  let codex: number;
+
+  beforeEach(() => {
+    run('DELETE FROM runs');
+    run('DELETE FROM allowance_samples');
+    setConnectionStatus(ids.env, 'ok');
+    saveSettings({ mode: 'always' });
+    updateAgent('code-review', { model: 'claude-sonnet-5-5', modelConnectionId: ids.model });
+    recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
+    codex = createConnection('model', 'openai', 'Codex', { model: 'gpt-test', roles: 'code-review' }, {});
+    setConnectionStatus(codex, 'ok');
+    fake.modelsFor = (c: any) => (c?.id === codex ? new CodexProvider(c.config) : undefined);
+    setLabels(label.size('m'), label.stage('code-review'));
+  });
+  afterEach(() => {
+    fake.modelsFor = undefined;
+    run('DELETE FROM runs');
+    run('DELETE FROM connections WHERE id = ?', codex);
+    saveSettings({ mode: 'paused' });
+  });
+  const candidate = () => buildQueue().find((c) => c.ticket.id === 1)!;
+
+  it('takes a run of a role it names when it is free, and leaves the others alone', () => {
+    fresh(codex);
+    expect(candidate()).toMatchObject({ agent: 'code-review', modelConnectionId: codex, model: 'gpt-test', billing: 'subscription', blockedBy: null });
+    setLabels(label.size('m'), label.stage('design'));
+    expect(candidate().modelConnectionId).not.toBe(codex);
+  });
+
+  it('leaves the run to the agent’s own model while it is busy, unread or paused', () => {
+    expect(candidate()).toMatchObject({ modelConnectionId: ids.model, model: 'claude-sonnet-5-5', blockedBy: null }); // no usage reading yet
+    fresh(codex);
+    const other = run("INSERT INTO tickets (repo_id, number, node_id, title, body, url, author, state, labels, updated_at) SELECT repo_id, 99, 'n99', 'Other', '', 'u', author, 'open', '[]', updated_at FROM tickets WHERE id = 1");
+    const busy = launch({ ticketId: Number(other.lastInsertRowid), agent: 'code-review', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: codex, model: 'gpt-test', billing: 'subscription' })!;
+    expect(candidate()).toMatchObject({ modelConnectionId: ids.model });
+    run("UPDATE runs SET status = 'succeeded', ended_at = ? WHERE id = ?", Date.now(), busy);
+    expect(candidate()).toMatchObject({ modelConnectionId: codex });
+    setConnectionPaused(codex, true);
+    expect(candidate()).toMatchObject({ modelConnectionId: ids.model });
+    run('DELETE FROM tickets WHERE number = 99');
+  });
+
+  it('runs through its own command with the sign-in volume, on the same prompt files', async () => {
+    fresh(codex);
+    fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'Fine.', findings: [] })] });
+    const id = launch({ ticketId: 1, agent: 'code-review', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: codex, model: 'gpt-test', billing: 'subscription' })!;
+    await settle(id);
+    // The fake host only answers the image's own steps, so this run ends without a result; what was started is the point.
+    const spec = fake.env.started.find((x: any) => x.entrypoint)!;
+    expect(spec.entrypoint).toEqual(['bash', '-c']);
+    expect(spec.cmd[0]).toContain('node /tmp/codex-run.mjs');
+    expect(spec.mounts).toEqual([{ volume: 'workshop-codex-home', target: '/codex' }]);
+    expect(spec.env).toMatchObject({ MODEL: 'gpt-test', CODEX_HOME: '/codex', CODEX_EFFORT: 'high' });
+    expect(spec.env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    expect(spec.files!['.workshop/prompt.md']).toBeTruthy();
+  });
+});

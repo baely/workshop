@@ -136,7 +136,10 @@ export async function narrate(now = Date.now()) {
         steps,
       })),
     );
-    const said = parseNarration(await ask(batch[0]!.run, prompt));
+    // The summary is a Claude Code call, so it borrows the credential of a run that is on Claude.
+    const lender = active.find((r) => r.model_connection_id && getConnection(r.model_connection_id)?.provider === 'anthropic');
+    if (!lender) return;
+    const said = parseNarration(await ask(lender, prompt));
     let changed = false;
     batch.forEach(({ run, lines }, i) => {
       const text = said.get(i + 1);

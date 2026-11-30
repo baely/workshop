@@ -104,7 +104,7 @@ async function describe(c: Connection): Promise<string> {
     }
     case 'anthropic': {
       const parts: string[] = [];
-      if (c.secret.apiKey) parts.push(`API key works (${await modelsOf(c).checkApiKey()} models)`);
+      if (c.secret.apiKey) parts.push(`API key works (${await modelsOf(c).checkApiKey!()} models)`);
       if (c.secret.oauthToken) {
         const usage = await probeAllowance(c.id, true);
         if (!usage) parts.push('A usage check is already running');
@@ -114,6 +114,12 @@ async function describe(c: Connection): Promise<string> {
       check(parts.length, 'Add a subscription token, an API key, or both.');
       return `${parts.join('. ')}.`;
     }
+  }
+  if (c.provider === 'openai') {
+    const usage = await probeAllowance(c.id, true);
+    if (!usage) return 'A usage check is already running.';
+    const windows = [usage.fiveHour ? `short window ${pct(usage.fiveHour)}` : '', usage.sevenDay ? `weekly ${pct(usage.sevenDay)}` : ''].filter(Boolean);
+    return `Codex is signed in${windows.length ? `: ${windows.join(', ')}` : ", but the plan doesn't report its usage"}.`;
   }
   throw new Error(`Unknown provider ${c.provider}`);
 }

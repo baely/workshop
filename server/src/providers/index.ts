@@ -3,11 +3,12 @@ import { seal, unseal } from '../crypto.ts';
 import { all, one, run } from '../db.ts';
 import { publish } from '../events.ts';
 import { AnthropicProvider, anthropicInfo, type AnthropicConfig, type AnthropicSecret } from './anthropic/index.ts';
+import { CodexProvider, codexInfo, type CodexConfig } from './openai/index.ts';
 import { DockerEnvironment, dockerInfo, type DockerConfig, type DockerSecret } from './docker/index.ts';
 import { GitHubApp, githubInfo, githubIssuesInfo, type GitHubConfig, type GitHubSecret } from './github/index.ts';
-import type { TicketSource } from './types.ts';
+import type { ModelProvider, TicketSource } from './types.ts';
 
-export const PROVIDERS: ProviderInfo[] = [githubInfo, githubIssuesInfo, dockerInfo, anthropicInfo];
+export const PROVIDERS: ProviderInfo[] = [githubInfo, githubIssuesInfo, dockerInfo, anthropicInfo, codexInfo];
 
 export const providerInfo = (id: string) => PROVIDERS.find((p) => p.id === id);
 
@@ -187,6 +188,10 @@ export function ticketsOf(c: Connection): TicketSource {
   return githubOf(app);
 }
 
-export function modelsOf(c: Connection) {
+export function modelsOf(c: Connection): ModelProvider & { checkApiKey?(): Promise<number> } {
+  if (c.provider === 'openai') return cached(c, () => new CodexProvider(c.config as CodexConfig));
   return cached(c, () => new AnthropicProvider(c.config as AnthropicConfig, c.secret as AnthropicSecret));
 }
+
+/** A model connection whose runs are counted against a plan's usage: a Claude subscription token, or Codex. */
+export const hasSubscription = (c: Connection | undefined): c is Connection => Boolean(c && c.kind === 'model' && (c.secret.oauthToken || c.provider === 'openai'));

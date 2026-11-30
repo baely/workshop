@@ -1,6 +1,6 @@
 // Every external tool sits behind one of these interfaces. Adding GitLab, Jira or another runtime
 // means a new folder under providers/ implementing the relevant interface, plus its ProviderInfo.
-import type { Billing } from '../api-types.ts';
+import type { AgentName, Billing } from '../api-types.ts';
 
 export interface RepoRef {
   fullName: string;
@@ -184,6 +184,8 @@ export interface StepSpec {
   /** Files written into the container before it starts (path → content). Names ending in "/" are folders. */
   files?: Record<string, string | Buffer>;
   volume?: string;
+  /** Other volumes on the host, by name, and where each is mounted. */
+  mounts?: { volume: string; target: string }[];
   labels: Record<string, string>;
   cpus?: number;
   memoryMb?: number;
@@ -235,9 +237,25 @@ export interface ModelInfo {
 }
 
 /** An AI model provider and the agent runtime that uses it (Claude Code first). */
+/** What a provider changes about a step when its agent isn't Claude Code, which the agent image's entrypoint runs. */
+export interface StepOverride {
+  entrypoint: string[];
+  cmd: string[];
+  env: Record<string, string>;
+  mounts: { volume: string; target: string }[];
+}
+
 export interface ModelProvider {
   models(): ModelInfo[];
   billing(): Billing[];
   /** Environment for the agent container; credentials for exactly one billing mode. */
   launchEnv(billing: Billing): Record<string, string>;
+  /** Its own way to run the agent (`run`) or read the plan's usage (`probe`); without it, the image's entrypoint does both. */
+  step?(kind: 'run' | 'probe'): StepOverride;
+  /** True when only one run may use the connection at a time. */
+  single?: boolean;
+  /** The agents whose runs it takes whenever it is free, whatever model they are set to. */
+  roles?(): AgentName[];
+  /** The model those runs use. */
+  model?(): string;
 }

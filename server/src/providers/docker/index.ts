@@ -216,7 +216,10 @@ export class DockerEnvironment implements Environment {
       Labels: spec.labels,
       HostConfig: {
         Init: true,
-        Mounts: spec.volume ? [{ Type: 'volume', Source: spec.volume, Target: '/work' }] : [],
+        Mounts: [
+          ...(spec.volume ? [{ Type: 'volume' as const, Source: spec.volume, Target: '/work' }] : []),
+          ...(spec.mounts ?? []).map((m) => ({ Type: 'volume' as const, Source: m.volume, Target: m.target })),
+        ],
         NanoCpus: spec.cpus ? Math.round(spec.cpus * 1e9) : undefined,
         Memory: spec.memoryMb ? Math.round(spec.memoryMb * 1048576) : undefined,
       },

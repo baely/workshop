@@ -3,12 +3,12 @@ import { clearAlert, raiseAlert } from '../alerts.ts';
 import { allowanceOf, allowanceViews, apiSpendSince, closeWeeks, recordProbe, SAMPLE_RETENTION_MS } from '../allowance.ts';
 import { AGENT_SIZES, type AgentName, type AgentSize, type Billing, type HostView, type QueueItem, type Settings, type SyncProgress, type TicketOrder } from '../api-types.ts';
 import { config } from '../config.ts';
-import { all, run } from '../db.ts';
+import { all, one, run } from '../db.ts';
 import { sweepMedia } from '../media.ts';
 import { publish } from '../events.ts';
 import { readClaudeLine, type ClaudeRun } from '../providers/anthropic/index.ts';
 import { slotsBySize, type DockerConfig } from '../providers/docker/index.ts';
-import { environmentOf, getConnection, listConnections, modelsOf, setConnectionStatus } from '../providers/index.ts';
+import { environmentOf, getConnection, hasSubscription, listConnections, modelsOf, setConnectionStatus } from '../providers/index.ts';
 import { appendLog, deleteLog, getRun, RUNNING_SQL, type RunRow } from '../runs.ts';
 import { check } from '../http/util.ts';
 import { sweepExpiredTokens } from '../http/tokens.ts';
@@ -218,6 +218,8 @@ async function allocateOnce() {
   resumePaused(s, now);
   const queue = allocate(s, now);
   probeStale(queue);
+  // A side lane holds nothing back while its reading is old, so nothing above asks for a new one.
+  for (const lane of sideLanes(s, now)) if (lane.stale && queue.some((c) => lane.roles.includes(c.agent))) void probeAllowance(lane.id).catch(() => {});
   const nextClock: ClockState = {
     withinHours: withinHours(s, new Date(now)),
     // The burndown's whole points: the meters move with the line.
@@ -593,6 +595,22 @@ const vcsConn = (r: RepoRow) => {
   }
 };
 
+/**
+ * The side lanes: connections that run one agent at a time (Codex on a ChatGPT plan) and take the roles they
+ * name whenever they are free. `free` is false while one of its runs is unfinished (a paused one still holds
+ * the sign-in) or its plan's usage holds it back; `stale` asks for a new usage reading.
+ */
+function sideLanes(s: Settings, now: number) {
+  return listConnections('model')
+    .filter((c) => !c.paused && c.status !== 'error' && modelsOf(c).single && modelsOf(c).roles)
+    .map((c) => {
+      const provider = modelsOf(c);
+      const block = allowanceBlock(allowanceOf(c.id), s, now);
+      const busy = Boolean(one("SELECT 1 FROM runs WHERE model_connection_id = ? AND ended_at IS NULL LIMIT 1", c.id));
+      return { id: c.id, roles: provider.roles!(), model: provider.model!(), free: !busy && !block, stale: !busy && block === 'Checking allowance' };
+    });
+}
+
 /** Every ticket Workshop could work on next, in order, each with the reason it's waiting (if any). */
 export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: { ignoreMode?: boolean } = {}): Candidate[] {
   const hosts = hostLoads();
@@ -611,6 +629,7 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
   }
   const graph = priorityGraph();
   const active = activeRunIds();
+  const lanes = sideLanes(s, now);
   const out: (Candidate & { priority: number; repoPriority: number; boosted: boolean })[] = [];
   for (const t of rows) {
     const repo = repos.get(t.repo_id)!;
@@ -632,8 +651,17 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
       blockedBy = `${conn!.name} has no ${cls.billing === 'api' ? 'API key' : 'subscription token'} for ${name}`;
     }
     let useConnection = conn;
+    let model = cls.model;
+    let billing = cls.billing;
+    // A free side lane takes the run, whatever the agent is set to; allocate starts one and the rest go the usual way.
+    const lane = blockedBy ? undefined : lanes.find((l) => l.free && l.roles.includes(agent));
+    if (lane) {
+      useConnection = getConnection(lane.id);
+      model = lane.model;
+      billing = 'subscription';
+    }
     // API-billed agents use their connection's key, paused or not: pausing only manages subscriptions.
-    if (!blockedBy && cls.billing === 'api') blockedBy = apiCapBlock(spentToday, s);
+    else if (!blockedBy && cls.billing === 'api') blockedBy = apiCapBlock(spentToday, s);
     else if (!blockedBy) {
       const subs = t.bypass_limits ? bypassPool : pool;
       const pick = pickSubscription(offering(subs, conn!.provider, cls.model!, conn!.id));
@@ -643,8 +671,12 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
       } else if (subs.some((c) => c.provider === conn!.provider)) blockedBy = `No Claude subscription that isn't paused offers ${cls.model}. Resume one on the Connections page`;
       else blockedBy = 'Every Claude subscription is paused. Resume one on the Connections page';
     }
+    // An agent set to a one-at-a-time connection directly waits its turn there.
+    if (!blockedBy && !lane && useConnection && modelsOf(useConnection).single && one('SELECT 1 FROM runs WHERE model_connection_id = ? AND ended_at IS NULL LIMIT 1', useConnection.id)) {
+      blockedBy = `${useConnection.name} runs one agent at a time`;
+    }
     const size = agentSize(agent, parseLabels(labelsOf(t)), Boolean(t.ui));
-    out.push({ ticket: t, repo, agent, mode, blockedBy, hostId: null, size, slot: null, modelConnectionId: useConnection?.id ?? null, model: cls.model, billing: cls.billing, pushed: Boolean(t.push), prioritised: Boolean(t.prioritised), bypassLimits: Boolean(t.bypass_limits), prioritisedFor, after: [], unblocks: graph.unblocks(t, repo), boosted, priority: stepPriority(step), repoPriority: repo.priority });
+    out.push({ ticket: t, repo, agent, mode, blockedBy, hostId: null, size, slot: null, modelConnectionId: useConnection?.id ?? null, model, billing, pushed: Boolean(t.push), prioritised: Boolean(t.prioritised), bypassLimits: Boolean(t.bypass_limits), prioritisedFor, after: [], unblocks: graph.unblocks(t, repo), boosted, priority: stepPriority(step), repoPriority: repo.priority });
   }
   // Hosts come last: a borrower leaves a larger pool to a larger ready candidate that could use it.
   // allocate rebuilds the queue after every start, so the borrower gets whatever is left.
@@ -705,17 +737,19 @@ export function probeAllowance(connectionId: number, force = false) {
 
 async function readAllowance(connectionId: number) {
   const conn = getConnection(connectionId);
-  if (!conn?.secret.oauthToken) throw new Error('This Claude connection has no subscription token.');
+  if (!hasSubscription(conn)) throw new Error('This Claude connection has no subscription token.');
   const hosts = listConnections('environment');
   const host = hosts.find((h) => h.status === 'ok') ?? hosts[0];
   if (!host) throw new Error('Add an agent host first: Workshop checks your allowance by briefly running Claude Code on one.');
   try {
     const env = environmentOf(host);
     await env.ensureImage(config.agentImage);
+    const own = modelsOf(conn).step?.('probe');
     const id = await env.start({
       image: config.agentImage,
       cmd: ['usage-probe'],
-      env: modelsOf(conn).launchEnv('subscription'),
+      ...own,
+      env: { ...modelsOf(conn).launchEnv('subscription'), ...own?.env },
       labels: { 'workshop.instance': config.instance, 'workshop.probe': String(connectionId) },
     });
     const claude: ClaudeRun = {};
@@ -742,7 +776,7 @@ async function readAllowance(connectionId: number) {
   } catch (e) {
     probeFailedAt.set(connectionId, Date.now());
     const reason = (e as Error).message.replace(/\.+$/, '');
-    raiseAlert('warning', 'allowance-probe', `Couldn't read your Claude usage (${conn.name}): ${reason}. Subscription launches wait until this works.`, `model:${connectionId}`);
+    raiseAlert('warning', 'allowance-probe', `Couldn't read your ${conn.provider === 'openai' ? 'ChatGPT' : 'Claude'} usage (${conn.name}): ${reason}. Subscription launches wait until this works.`, `model:${connectionId}`);
     throw e;
   }
 }

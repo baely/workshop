@@ -8,7 +8,7 @@ import type { AgentClassView, AgentName, AlertView, LogEntry, ModelOption, Ticke
 import { all, one, run } from '../db.ts';
 import { bus, openSse, publish } from '../events.ts';
 import { listMedia, mediaDir, mediaView } from '../media.ts';
-import { getConnection, listConnections, modelsOf, setBurndown, setLimits } from '../providers/index.ts';
+import { getConnection, hasSubscription, listConnections, modelsOf, setBurndown, setLimits } from '../providers/index.ts';
 import { ACTIVE_STATUSES, getRun, logBus, readLog, runView, runViews, ticketRunViews } from '../runs.ts';
 import { pushRefusal, startOfDay, withinHours } from '../scheduler/gates.ts';
 import { hostViews, kick, launchNow, queueView, refreshNow, resumeNow, syncProgress, syncSoon } from '../scheduler/loop.ts';
@@ -107,7 +107,7 @@ apiRouter.get('/usage', (_req, res) => {
 /** A Claude subscription's own usage limits. */
 apiRouter.put('/usage/limits/:connectionId', (req, res) => {
   const c = getConnection(Number(req.params.connectionId));
-  check(c && c.kind === 'model' && c.secret.oauthToken, "That isn't a Claude subscription connection.", 404);
+  check(hasSubscription(c), "That isn't a Claude subscription connection.", 404);
   const b = req.body ?? {};
   const limits = { ...c.limits };
   if (b.fiveHour !== undefined) limits.fiveHour = num(b.fiveHour, '5-hour limit', 0, 100);
