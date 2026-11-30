@@ -31,9 +31,10 @@ export interface CodexConfig {
 
 export const CODEX_VERSION = '0.172.0';
 const DEFAULT_VOLUME = 'workshop-codex-home';
-const DEFAULT_ROLES = 'code-review';
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const ROLES: AgentName[] = ['classifier', 'design', 'design-review', 'implement', 'code-review', 'merge'];
+/** Every agent, unless the connection names some. */
+const DEFAULT_ROLES = ROLES.join(', ');
 
 type ModelClass = 'small' | 'standard' | 'large';
 const DEFAULT_CLASS: Record<ModelClass, string> = { small: 'gpt-6-luna', standard: 'gpt-6.2-sol', large: 'gpt-6.2-astra' };
@@ -71,7 +72,7 @@ export const codexInfo: ProviderInfo = {
       placeholder: DEFAULT_VOLUME,
       help: `A Docker volume on the agent host that holds the Codex sign-in. Create it by running "codex login --device-auth" in a container with the volume mounted at /codex and CODEX_HOME=/codex.`,
     },
-    { key: 'roles', label: 'Takes work from', type: 'text', placeholder: DEFAULT_ROLES, help: `Comma-separated agents: ${ROLES.join(', ')}. Each of their runs goes to Codex when it has room, and to the agent's own model otherwise.` },
+    { key: 'roles', label: 'Only these agents', type: 'text', placeholder: 'All agents', help: `Optional. Leave empty and Codex takes any agent's run when it is its turn in your order. To hold it to some, name them, comma-separated: ${ROLES.join(', ')}.` },
     { key: 'slots', label: 'Agents at once', type: 'text', placeholder: '1', help: 'Each still takes a slot on the agent host. They share the one sign-in, as agents in the Codex app do.' },
     { key: 'large', label: 'In place of Opus and Fable', type: 'text', placeholder: DEFAULT_CLASS.large },
     { key: 'standard', label: 'In place of Sonnet', type: 'text', placeholder: DEFAULT_CLASS.standard },
