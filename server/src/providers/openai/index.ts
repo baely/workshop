@@ -15,12 +15,18 @@ export interface CodexConfig {
   effort?: string;
   /** Comma-separated agent names it takes work from. */
   roles?: string;
+  /** API list prices in US dollars per million tokens, for the cost shown beside a run: the plan itself charges nothing per run. */
+  priceInput?: string;
+  priceCached?: string;
+  priceOutput?: string;
 }
 
 export const CODEX_VERSION = '0.172.0';
 const DEFAULT_VOLUME = 'workshop-codex-home';
 const DEFAULT_MODEL = 'gpt-6.2-sol';
 const DEFAULT_ROLES = 'code-review';
+/** gpt-6.2-sol's API list prices per million tokens as price trackers gave them in November 2026; edit them on the connection. */
+const DEFAULT_PRICES = { input: 2, cached: 0.2, output: 10 };
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const ROLES: AgentName[] = ['classifier', 'design', 'design-review', 'implement', 'code-review', 'merge'];
 
@@ -39,6 +45,9 @@ export const codexInfo: ProviderInfo = {
     },
     { key: 'model', label: 'Model', type: 'text', placeholder: DEFAULT_MODEL },
     { key: 'effort', label: 'Reasoning effort', type: 'text', placeholder: 'high', help: `One of ${EFFORTS.join(', ')}.` },
+    { key: 'priceInput', label: 'List price: input ($ per million tokens)', type: 'text', placeholder: String(DEFAULT_PRICES.input), help: 'Codex reports tokens but no cost, so Workshop works out what each run would cost at API list prices, as it shows for Claude. Your plan is not charged per run.' },
+    { key: 'priceCached', label: 'List price: cached input', type: 'text', placeholder: String(DEFAULT_PRICES.cached) },
+    { key: 'priceOutput', label: 'List price: output', type: 'text', placeholder: String(DEFAULT_PRICES.output) },
     { key: 'roles', label: 'Takes work from', type: 'text', placeholder: DEFAULT_ROLES, help: `Comma-separated agents: ${ROLES.join(', ')}. Each of their runs goes to Codex when it is free, and to the agent's own model otherwise.` },
   ],
 };
@@ -76,7 +85,15 @@ export class CodexProvider implements ModelProvider {
   launchEnv(): Record<string, string> {
     const effort = this.cfg.effort?.trim() || 'high';
     // Codex's own names; an agent's Claude effort setting doesn't carry over.
-    return { CODEX_HOME: '/codex', CODEX_BIN: '/codex/cli/node_modules/.bin/codex', CODEX_EFFORT: EFFORTS.includes(effort) ? effort : 'high' };
+    const price = (v: string | undefined, fallback: number) => String(Number.isFinite(Number(v)) && v?.trim() ? Math.max(0, Number(v)) : fallback);
+    return {
+      CODEX_HOME: '/codex',
+      CODEX_BIN: '/codex/cli/node_modules/.bin/codex',
+      CODEX_EFFORT: EFFORTS.includes(effort) ? effort : 'high',
+      CODEX_PRICE_INPUT: price(this.cfg.priceInput, DEFAULT_PRICES.input),
+      CODEX_PRICE_CACHED: price(this.cfg.priceCached, DEFAULT_PRICES.cached),
+      CODEX_PRICE_OUTPUT: price(this.cfg.priceOutput, DEFAULT_PRICES.output),
+    };
   }
 
   /** The agent image's entrypoint only knows Claude Code, so a Codex step brings its own. */

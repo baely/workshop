@@ -5251,7 +5251,7 @@ describe('a side lane (Codex on a ChatGPT plan)', () => {
     setLabels(label.size('m'), label.stage('code-review'));
   });
   afterEach(() => {
-    fake.modelsFor = undefined;
+    fake.modelsFor = null;
     run('DELETE FROM runs');
     run('DELETE FROM connections WHERE id = ?', codex);
     saveSettings({ mode: 'paused' });
@@ -5288,7 +5288,7 @@ describe('a side lane (Codex on a ChatGPT plan)', () => {
     expect(spec.entrypoint).toEqual(['bash', '-c']);
     expect(spec.cmd[0]).toContain('node /tmp/codex-run.mjs');
     expect(spec.mounts).toEqual([{ volume: 'workshop-codex-home', target: '/codex' }]);
-    expect(spec.env).toMatchObject({ MODEL: 'gpt-test', CODEX_HOME: '/codex', CODEX_EFFORT: 'high' });
+    expect(spec.env).toMatchObject({ MODEL: 'gpt-test', CODEX_HOME: '/codex', CODEX_EFFORT: 'high', CODEX_PRICE_INPUT: '2', CODEX_PRICE_CACHED: '0.2', CODEX_PRICE_OUTPUT: '10' });
     expect(spec.env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
     expect(spec.files!['.workshop/prompt.md']).toBeTruthy();
   });

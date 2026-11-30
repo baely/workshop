@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error a plain script that also runs inside the agent container
-import { dropNulls, strictSchema } from '../src/providers/openai/codex-run.mjs';
+import { dropNulls, listCost, strictSchema } from '../src/providers/openai/codex-run.mjs';
 import { schemaFor } from '../src/workflow/schemas.ts';
 
 describe('the Codex adapter', () => {
@@ -29,6 +29,12 @@ describe('the Codex adapter', () => {
       const schema = schemaFor(agent, { noticed: true, blockers: true });
       expect(optional(strictSchema(schema))).toEqual([]);
     }
+  });
+
+  it('prices a run at the list prices it is given: cached input at its own rate, and nothing without prices', () => {
+    const prices = { CODEX_PRICE_INPUT: '2', CODEX_PRICE_CACHED: '0.2', CODEX_PRICE_OUTPUT: '10' };
+    expect(listCost({ input_tokens: 4_767_080, cached_input_tokens: 4_624_512, output_tokens: 18_907 }, prices)).toBeCloseTo(1.3991, 4);
+    expect(listCost({ input_tokens: 10, output_tokens: 10 }, {})).toBeUndefined();
   });
 
   it('drops the nulls from a result', () => {

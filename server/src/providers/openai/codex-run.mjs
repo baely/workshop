@@ -101,6 +101,15 @@ const usageOf = (u) => ({
   output_tokens: u.output_tokens ?? 0,
 });
 
+/** What the tokens would cost at the API list prices Workshop was given, in US dollars; undefined without prices. */
+export function listCost(u, env = process.env) {
+  const rate = (name) => Number(env[name]);
+  if (![rate('CODEX_PRICE_INPUT'), rate('CODEX_PRICE_CACHED'), rate('CODEX_PRICE_OUTPUT')].every(Number.isFinite)) return undefined;
+  const cached = u.cached_input_tokens ?? 0;
+  const usd = (Math.max(0, (u.input_tokens ?? 0) - cached) * rate('CODEX_PRICE_INPUT') + cached * rate('CODEX_PRICE_CACHED') + (u.output_tokens ?? 0) * rate('CODEX_PRICE_OUTPUT')) / 1e6;
+  return Math.round(usd * 1e4) / 1e4;
+}
+
 /** One Codex item as Claude Code's assistant and user messages. `n` numbers the messages. */
 function translate(event, n) {
   const item = event.item ?? {};
@@ -208,6 +217,7 @@ async function run() {
     num_turns: Math.max(turns, n),
     duration_ms: Date.now() - started,
     usage: usageOf(usage),
+    total_cost_usd: listCost(usage),
   });
   return structured === undefined ? 1 : 0;
 }
