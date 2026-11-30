@@ -956,7 +956,7 @@ async function publishRun(ctx: Ctx) {
     const parts = plan.split;
     await step('split', () => openParts(ctx, t, parts));
     const opened = partsOf(getTicket(t.id)!);
-    partsLine = `${opened.map((p) => `- [ ] #${p.number}`).join('\n')}\n\nWorkshop works on those and leaves this ticket alone. Close it when they're done.`;
+    partsLine = `${opened.map((p) => `- [ ] #${p.number}`).join('\n')}\n\nWorkshop works on those and leaves this ticket alone, then closes it when they are all closed.`;
   }
   if (plan.createBranch) {
     await step('branch', async () => {
