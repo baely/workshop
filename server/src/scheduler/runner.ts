@@ -240,6 +240,8 @@ async function prepareSpec(ctx: Ctx) {
       CLEAN_URL: access.cleanUrl,
       BRANCH: branchOf(ctx.ticket),
       BASE_BRANCH: ctx.repo.default_branch,
+      // Reviewers judge the change as it was made, not a merge of the base into it.
+      MERGE_BASE: ctx.run.agent === 'code-review' || ctx.run.agent === 'design-review' ? '' : '1',
       GIT_NAME: access.name,
       GIT_EMAIL: access.email,
     },

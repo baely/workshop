@@ -234,6 +234,7 @@ describe('runner', () => {
     const [prepare, agent, publish] = fake.env.started as StepSpec[];
     expect(fake.env.started.map((s: StepSpec) => s.cmd[0])).toEqual(['prepare', 'run', 'publish']);
     expect(prepare.env.REPO_URL).toContain('READ');
+    expect(prepare.env.MERGE_BASE).toBe('1');
     expect(publish.env.PUSH_URL).toContain('WRITE');
     expect(JSON.stringify(agent.env)).not.toMatch(/READ|WRITE|x-access-token/);
     expect(agent.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('sk-ant-oat01-test');
@@ -256,6 +257,7 @@ describe('runner', () => {
     const { r: reviewed, env } = await review([finding()], { tests: 'npm test: 12 passed, tsc: clean' });
     expect(reviewed.status).toBe('succeeded');
     expect(env.started.map((s: StepSpec) => s.cmd[0])).toEqual(['prepare', 'run']);
+    expect(env.spec('prepare')!.env.MERGE_BASE).toBe('');
     const system = env.spec('run')!.files!['.workshop/system.md'] as string;
     expect(system).toContain('You are the Code reviewer.');
     expect(system).not.toContain('Workshop pushes it');
