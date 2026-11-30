@@ -22,7 +22,7 @@ const { allowanceBlock } = await import('../src/scheduler/gates.ts');
 const { config } = await import('../src/config.ts');
 const { initCrypto } = await import('../src/crypto.ts');
 const { all, initDb, one, run } = await import('../src/db.ts');
-const { createConnection, getConnection, reorderConnections, setBurndown, setConnectionPaused, setConnectionStatus, setLimits } = await import('../src/providers/index.ts');
+const { createConnection, getConnection, listConnections, reorderConnections, setBurndown, setConnectionPaused, setConnectionStatus, setLimits } = await import('../src/providers/index.ts');
 const { bus, publish } = await import('../src/events.ts');
 const { activity, appendLog, getRun, readLog, runView } = await import('../src/runs.ts');
 const { sweepMedia } = await import('../src/media.ts');
@@ -5236,5 +5236,79 @@ describe('the weekly burndown', () => {
       probeIdle(Date.now() + 2 * H);
       expect(probes()).toBe(0);
     });
+  });
+});
+
+const { CodexProvider } = await import('../src/providers/openai/index.ts');
+
+describe('a side lane (Codex on a ChatGPT plan)', () => {
+  const setLabels = (...labels: string[]) => run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify(labels));
+  const fresh = (id: number) => recordProbe(id, null, { pct: 10, resetsAt: Date.now() + 86400_000 });
+  let codex: number;
+
+  beforeEach(() => {
+    run('DELETE FROM runs');
+    run('DELETE FROM allowance_samples');
+    setConnectionStatus(ids.env, 'ok');
+    saveSettings({ mode: 'always' });
+    updateAgent('code-review', { model: 'claude-sonnet-5-5', modelConnectionId: ids.model });
+    recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
+    codex = createConnection('model', 'openai', 'Codex', { standard: 'gpt-test', roles: 'code-review' }, {});
+    setConnectionStatus(codex, 'ok');
+    fake.modelsFor = (c: any) => (c?.id === codex ? new CodexProvider(c.config) : undefined);
+    setLabels(label.size('m'), label.stage('code-review'));
+  });
+  afterEach(() => {
+    fake.modelsFor = null;
+    run('DELETE FROM runs');
+    run('DELETE FROM connections WHERE id = ?', codex);
+    saveSettings({ mode: 'paused' });
+  });
+  const candidate = () => buildQueue().find((c) => c.ticket.id === 1)!;
+
+  const first = (...order: number[]) => reorderConnections([...order, ...listConnections('model').map((c: any) => c.id).filter((id: number) => !order.includes(id))]);
+  afterEach(() => first(ids.model));
+
+  it('is one more subscription in your order: first in line it takes the runs of the agents it names, on its model of the same class', () => {
+    fresh(codex);
+    expect(candidate()).toMatchObject({ agent: 'code-review', modelConnectionId: ids.model, model: 'claude-sonnet-5-5' }); // Claude is first
+    first(codex);
+    expect(candidate()).toMatchObject({ agent: 'code-review', modelConnectionId: codex, model: 'gpt-test', billing: 'subscription', blockedBy: null });
+    updateAgent('code-review', { model: 'claude-opus-5-5', modelConnectionId: ids.model });
+    expect(candidate()).toMatchObject({ modelConnectionId: codex, model: 'gpt-6.2-astra' });
+    setLabels(label.size('m'), label.stage('design'));
+    expect(candidate().modelConnectionId).not.toBe(codex); // not an agent it takes
+  });
+
+  it('passes a run on to the next subscription while it is full or paused, and holds it while its usage is being read', () => {
+    first(codex);
+    expect(candidate()).toMatchObject({ modelConnectionId: codex, blockedBy: 'Checking allowance' }); // no usage reading yet
+    fresh(codex);
+    const other = run("INSERT INTO tickets (repo_id, number, node_id, title, body, url, author, state, labels, updated_at) SELECT repo_id, 99, 'n99', 'Other', '', 'u', author, 'open', '[]', updated_at FROM tickets WHERE id = 1");
+    const busy = launch({ ticketId: Number(other.lastInsertRowid), agent: 'code-review', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: codex, model: 'gpt-test', billing: 'subscription' })!;
+    expect(candidate()).toMatchObject({ modelConnectionId: ids.model, model: 'claude-sonnet-5-5' });
+    run("UPDATE connections SET config = json_set(config, '$.slots', '2'), updated_at = updated_at + 1 WHERE id = ?", codex);
+    expect(candidate()).toMatchObject({ modelConnectionId: codex }); // room for two
+    run("UPDATE runs SET status = 'succeeded', ended_at = ? WHERE id = ?", Date.now(), busy);
+    setConnectionPaused(codex, true);
+    expect(candidate()).toMatchObject({ modelConnectionId: ids.model });
+    setConnectionPaused(codex, false);
+    run('DELETE FROM tickets WHERE number = 99');
+  });
+
+  it('runs through its own command with the sign-in volume, on the same prompt files', async () => {
+    fresh(codex);
+    fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'Fine.', findings: [] })] });
+    const id = launch({ ticketId: 1, agent: 'code-review', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: codex, model: 'gpt-test', billing: 'subscription' })!;
+    await settle(id);
+    // The fake host only answers the image's own steps, so this run ends without a result; what was started is the point.
+    const spec = fake.env.started.find((x: any) => x.entrypoint)!;
+    expect(spec.entrypoint).toEqual(['bash', '-c']);
+    expect(spec.cmd[0]).toContain('node /tmp/codex-run.mjs');
+    expect(spec.mounts).toEqual([{ volume: 'workshop-codex-home', target: '/codex' }]);
+    expect(spec.env).toMatchObject({ MODEL: 'gpt-test', CODEX_HOME: '/codex', CODEX_EFFORT: 'high' });
+    expect(JSON.parse(spec.env.CODEX_PRICES)['gpt-6.2-sol']).toEqual([2, 0.2, 10]);
+    expect(spec.env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    expect(spec.files!['.workshop/prompt.md']).toBeTruthy();
   });
 });

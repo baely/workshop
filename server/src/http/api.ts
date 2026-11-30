@@ -8,7 +8,7 @@ import type { AgentClassView, AgentName, AlertView, LogEntry, ModelOption, Ticke
 import { all, one, run } from '../db.ts';
 import { bus, openSse, publish } from '../events.ts';
 import { listMedia, mediaDir, mediaView } from '../media.ts';
-import { getConnection, listConnections, modelsOf, setBurndown, setLimits } from '../providers/index.ts';
+import { getConnection, hasSubscription, listConnections, modelsOf, setBurndown, setLimits } from '../providers/index.ts';
 import { ACTIVE_STATUSES, getRun, logBus, readLog, runView, runViews, ticketRunViews } from '../runs.ts';
 import { pushRefusal, startOfDay, withinHours } from '../scheduler/gates.ts';
 import { hostViews, kick, launchNow, queueView, refreshNow, resumeNow, syncProgress, syncSoon } from '../scheduler/loop.ts';
@@ -107,7 +107,7 @@ apiRouter.get('/usage', (_req, res) => {
 /** A Claude subscription's own usage limits. */
 apiRouter.put('/usage/limits/:connectionId', (req, res) => {
   const c = getConnection(Number(req.params.connectionId));
-  check(c && c.kind === 'model' && c.secret.oauthToken, "That isn't a Claude subscription connection.", 404);
+  check(hasSubscription(c), "That isn't a Claude subscription connection.", 404);
   const b = req.body ?? {};
   const limits = { ...c.limits };
   if (b.fiveHour !== undefined) limits.fiveHour = num(b.fiveHour, '5-hour limit', 0, 100);
@@ -223,11 +223,23 @@ apiRouter.post('/agents/:name/accept-default', (req, res) => {
 });
 
 apiRouter.get('/models', (_req, res) => {
-  const options: ModelOption[] = listConnections('model').flatMap((c) => {
+  // One entry per model, whichever subscriptions offer it: which subscription runs an agent is your order on the
+  // Connections page, not a choice made here. A subscription that pairs models (Codex) adds the model it would use.
+  const conns = listConnections('model');
+  const pairing = conns.map((c) => ({ c, provider: modelsOf(c) })).find((x) => x.provider.model && !x.c.paused)?.provider;
+  const short = (id: string) => (pairing!.models().find((m) => m.id === id)?.label ?? id).replace(/\s*\(.*\)$/, '');
+  const options = new Map<string, ModelOption>();
+  // A working connection first, so the one an agent is saved with is one that can run it.
+  for (const c of [...conns].sort((a, b) => Number(a.paused || a.status === 'error') - Number(b.paused || b.status === 'error'))) {
     const provider = modelsOf(c);
-    return provider.models().map((m) => ({ connectionId: c.id, connectionName: c.name, id: m.id, label: m.label, billing: provider.billing() }));
-  });
-  res.json(options);
+    if (provider.model) continue;
+    for (const m of provider.models()) {
+      const seen = options.get(m.id);
+      if (seen) seen.billing = [...new Set([...seen.billing, ...provider.billing()])];
+      else options.set(m.id, { connectionId: c.id, connectionName: c.name, id: m.id, label: pairing ? `${m.label} / ${short(pairing.model!(m.id))}` : m.label, billing: provider.billing() });
+    }
+  }
+  res.json([...options.values()]);
 });
 
 apiRouter.get('/tickets', (req, res) => {
