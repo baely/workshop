@@ -5275,6 +5275,13 @@ describe('a side lane (Codex on a ChatGPT plan)', () => {
     expect(candidate()).toMatchObject({ modelConnectionId: codex });
     setConnectionPaused(codex, true);
     expect(candidate()).toMatchObject({ modelConnectionId: ids.model });
+    setConnectionPaused(codex, false);
+
+    // With room for two, a second run goes to it while the first is still going.
+    run("UPDATE runs SET status = 'running', ended_at = NULL WHERE id = ?", busy);
+    expect(candidate()).toMatchObject({ modelConnectionId: ids.model });
+    run("UPDATE connections SET config = json_set(config, '$.slots', '2'), updated_at = updated_at + 1 WHERE id = ?", codex);
+    expect(candidate()).toMatchObject({ modelConnectionId: codex });
     run('DELETE FROM tickets WHERE number = 99');
   });
 

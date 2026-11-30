@@ -252,8 +252,8 @@ export interface ModelProvider {
   launchEnv(billing: Billing): Record<string, string>;
   /** Its own way to run the agent (`run`) or read the plan's usage (`probe`); without it, the image's entrypoint does both. */
   step?(kind: 'run' | 'probe'): StepOverride;
-  /** True when only one run may use the connection at a time. */
-  single?: boolean;
+  /** How many runs may use the connection at once, when it has a limit of its own. */
+  limit?(): number;
   /** The agents whose runs it takes whenever it is free, whatever model they are set to. */
   roles?(): AgentName[];
   /** The model those runs use. */

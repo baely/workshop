@@ -3,9 +3,9 @@ import type { AgentName, Billing, ProviderInfo } from '../../api-types.ts';
 import type { ModelInfo, ModelProvider, StepOverride } from '../types.ts';
 
 /**
- * Codex on a ChatGPT plan, as a side lane: one agent at a time, for the roles the connection names, whenever
- * it is free. The plan's sign-in is a file Codex rewrites as its tokens refresh, and OpenAI says not to share
- * it between concurrent jobs, so it lives in a Docker volume on the agent host and one run uses it at a time.
+ * Codex on a ChatGPT plan, as a side lane: a few agents at a time, for the roles the connection names, whenever
+ * it has room. The plan's sign-in is a file Codex rewrites as its tokens refresh, so copies of it go stale; it
+ * lives in one Docker volume on the agent host that every Codex run mounts, and they share it under Codex's own lock.
  * Codex itself is installed into that volume the first time, so the agent images stay as they are.
  */
 export interface CodexConfig {
@@ -15,6 +15,8 @@ export interface CodexConfig {
   effort?: string;
   /** Comma-separated agent names it takes work from. */
   roles?: string;
+  /** How many agents it runs at once (1 to 8). */
+  slots?: string;
   /** API list prices in US dollars per million tokens, for the cost shown beside a run: the plan itself charges nothing per run. */
   priceInput?: string;
   priceCached?: string;
@@ -34,7 +36,7 @@ export const codexInfo: ProviderInfo = {
   id: 'openai',
   kind: 'model',
   name: 'Codex',
-  description: 'Runs one agent at a time with Codex on your ChatGPT plan, beside your Claude agents: it takes the roles you name whenever it is free.',
+  description: 'Runs agents with Codex on your ChatGPT plan, beside your Claude agents: it takes the roles you name whenever it has room.',
   fields: [
     {
       key: 'volume',
@@ -45,6 +47,7 @@ export const codexInfo: ProviderInfo = {
     },
     { key: 'model', label: 'Model', type: 'text', placeholder: DEFAULT_MODEL },
     { key: 'effort', label: 'Reasoning effort', type: 'text', placeholder: 'high', help: `One of ${EFFORTS.join(', ')}.` },
+    { key: 'slots', label: 'Agents at once', type: 'text', placeholder: '1', help: 'Each still takes a slot on the agent host. They share the one sign-in, as agents in the Codex app do.' },
     { key: 'priceInput', label: 'List price: input ($ per million tokens)', type: 'text', placeholder: String(DEFAULT_PRICES.input), help: 'Codex reports tokens but no cost, so Workshop works out what each run would cost at API list prices, as it shows for Claude. Your plan is not charged per run.' },
     { key: 'priceCached', label: 'List price: cached input', type: 'text', placeholder: String(DEFAULT_PRICES.cached) },
     { key: 'priceOutput', label: 'List price: output', type: 'text', placeholder: String(DEFAULT_PRICES.output) },
@@ -61,8 +64,11 @@ export class CodexProvider implements ModelProvider {
     this.cfg = cfg;
   }
 
-  /** One sign-in file, one run. */
-  readonly single = true;
+  /** How many agents it runs at once. They share the one sign-in file in the volume, as agents in the Codex app do. */
+  limit(): number {
+    const n = Math.floor(Number(this.cfg.slots));
+    return n >= 1 ? Math.min(n, 8) : 1;
+  }
 
   model(): string {
     return this.cfg.model?.trim() || DEFAULT_MODEL;

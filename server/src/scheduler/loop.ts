@@ -596,17 +596,19 @@ const vcsConn = (r: RepoRow) => {
 };
 
 /**
- * The side lanes: connections that run one agent at a time (Codex on a ChatGPT plan) and take the roles they
- * name whenever they are free. `free` is false while one of its runs is unfinished (a paused one still holds
- * the sign-in) or its plan's usage holds it back; `stale` asks for a new usage reading.
+ * The side lanes: connections with a limit of their own (Codex on a ChatGPT plan) that take the roles they
+ * name whenever they have room. `free` is false while as many of its runs as it allows are unfinished (a paused
+ * one counts) or its plan's usage holds it back; `stale` asks for a new usage reading.
  */
+const unfinishedOn = (connectionId: number) => one<{ n: number }>('SELECT COUNT(*) AS n FROM runs WHERE model_connection_id = ? AND ended_at IS NULL', connectionId)!.n;
+
 function sideLanes(s: Settings, now: number) {
   return listConnections('model')
-    .filter((c) => !c.paused && c.status !== 'error' && modelsOf(c).single && modelsOf(c).roles)
+    .filter((c) => !c.paused && c.status !== 'error' && modelsOf(c).limit && modelsOf(c).roles)
     .map((c) => {
       const provider = modelsOf(c);
       const block = allowanceBlock(allowanceOf(c.id), s, now);
-      const busy = Boolean(one("SELECT 1 FROM runs WHERE model_connection_id = ? AND ended_at IS NULL LIMIT 1", c.id));
+      const busy = unfinishedOn(c.id) >= provider.limit!();
       return { id: c.id, roles: provider.roles!(), model: provider.model!(), free: !busy && !block, stale: !busy && block === 'Checking allowance' };
     });
 }
@@ -672,8 +674,9 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
       else blockedBy = 'Every Claude subscription is paused. Resume one on the Connections page';
     }
     // An agent set to a one-at-a-time connection directly waits its turn there.
-    if (!blockedBy && !lane && useConnection && modelsOf(useConnection).single && one('SELECT 1 FROM runs WHERE model_connection_id = ? AND ended_at IS NULL LIMIT 1', useConnection.id)) {
-      blockedBy = `${useConnection.name} runs one agent at a time`;
+    const limit = !blockedBy && !lane && useConnection ? modelsOf(useConnection).limit?.() : undefined;
+    if (limit !== undefined && unfinishedOn(useConnection!.id) >= limit) {
+      blockedBy = `${useConnection!.name} is running ${limit === 1 ? 'its one agent' : `its ${limit} agents`}`;
     }
     const size = agentSize(agent, parseLabels(labelsOf(t)), Boolean(t.ui));
     out.push({ ticket: t, repo, agent, mode, blockedBy, hostId: null, size, slot: null, modelConnectionId: useConnection?.id ?? null, model, billing, pushed: Boolean(t.push), prioritised: Boolean(t.prioritised), bypassLimits: Boolean(t.bypass_limits), prioritisedFor, after: [], unblocks: graph.unblocks(t, repo), boosted, priority: stepPriority(step), repoPriority: repo.priority });
