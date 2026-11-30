@@ -16,9 +16,9 @@ function AgentForm({ agent, models }: { agent: AgentClassView; models: ModelOpti
   const [error, setError] = useState<string | null>(null);
   useEffect(() => setDraft(agent), [agent]);
 
-  const key = (m: { connectionId: number | null; id: string | null }) => `${m.connectionId}:${m.id}`;
-  const selected = models.find((m) => key(m) === key({ connectionId: draft.modelConnectionId, id: draft.model }));
-  const connections = [...new Map(models.map((m) => [m.connectionId, m.connectionName])).entries()];
+  // A model is chosen by name: which subscription runs it is your order on the Connections page.
+  const key = (m: { id: string | null }) => String(m.id);
+  const selected = models.find((m) => key(m) === key({ id: draft.model }));
   const set = (patch: Partial<AgentClassView>) => {
     setDraft({ ...draft, ...patch });
     setSaved(false);
@@ -58,16 +58,10 @@ function AgentForm({ agent, models }: { agent: AgentClassView; models: ModelOpti
               }}
             >
               <option value="">Choose a model</option>
-              {connections.map(([id, name]) => (
-                <optgroup key={id} label={name}>
-                  {models
-                    .filter((m) => m.connectionId === id)
-                    .map((m) => (
-                      <option key={key(m)} value={key(m)}>
-                        {m.label}
-                      </option>
-                    ))}
-                </optgroup>
+              {models.map((m) => (
+                <option key={key(m)} value={key(m)}>
+                  {m.label}
+                </option>
               ))}
             </select>
           </Field>
@@ -133,7 +127,7 @@ export function Agents() {
   const { data: models } = useApi<ModelOption[]>('/models', ['connections']);
   const [name, setName] = useState<string | null>(null);
   const current = agents?.find((a) => a.name === name) ?? agents?.[0];
-  const modelLabel = (a: AgentClassView) => models?.find((m) => m.id === a.model && m.connectionId === a.modelConnectionId)?.label ?? a.model ?? 'No model';
+  const modelLabel = (a: AgentClassView) => models?.find((m) => m.id === a.model)?.label ?? a.model ?? 'No model';
   return (
     <div className="master">
       <ErrorNote error={error} />

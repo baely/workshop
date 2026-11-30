@@ -218,8 +218,6 @@ async function allocateOnce() {
   resumePaused(s, now);
   const queue = allocate(s, now);
   probeStale(queue);
-  // A side lane holds nothing back while its reading is old, so nothing above asks for a new one.
-  for (const lane of sideLanes(s, now)) if (lane.stale && queue.some((c) => lane.roles.includes(c.agent))) void probeAllowance(lane.id).catch(() => {});
   const nextClock: ClockState = {
     withinHours: withinHours(s, new Date(now)),
     // The burndown's whole points: the meters move with the line.
@@ -420,16 +418,37 @@ export async function mergeApproved(pushedOnly: boolean) {
   }
 }
 
-/** Every Claude subscription in your order that isn't paused, with the models it offers and what holds it back. */
+/**
+ * Every subscription in your order that isn't paused, with the models it offers and what holds it back. One with a
+ * limit of its own (Codex) also says which agents it takes (`roles`), whether it is at that limit (`full`), and
+ * which of its models stands in for an agent's own (`pair`).
+ */
 function subscriptions(s: Settings, now: number, ignoreLimits = false) {
   return listConnections('model')
     .filter((c) => !c.paused && modelsOf(c).billing().includes('subscription'))
-    .map((c) => ({ id: c.id, provider: c.provider, models: modelsOf(c).models().map((m) => m.id), block: allowanceBlock(allowanceOf(c.id), s, now, ignoreLimits), failing: probeFailing(c.id, now) }));
+    .map((c) => {
+      const provider = modelsOf(c);
+      const limit = provider.limit?.();
+      return {
+        id: c.id,
+        provider: c.provider,
+        models: provider.models().map((m) => m.id),
+        block: allowanceBlock(allowanceOf(c.id), s, now, ignoreLimits),
+        failing: probeFailing(c.id, now),
+        roles: provider.roles?.() ?? null,
+        full: limit !== undefined && unfinishedOn(c.id) >= limit,
+        pair: provider.model ? (own: string | null) => provider.model!(own) : null,
+      };
+    });
 }
 
-/** The subscriptions that can run `model` for `provider`. The agent's own connection (`own`) counts as offering its model. */
-const offering = (pool: ReturnType<typeof subscriptions>, provider: string, model: string, own?: number) =>
-  pool.filter((c) => c.provider === provider && (c.id === own || c.models.includes(model)));
+/**
+ * The subscriptions that can take a run of `agent` set to `model` on `provider`. One of that provider counts when it
+ * offers the model (the agent's own connection, `own`, always does). One that pairs models (Codex) counts for the
+ * agents it takes, while it has room: it is passed over when full, so the run goes to the next in your order.
+ */
+const offering = (pool: ReturnType<typeof subscriptions>, provider: string, model: string, own?: number, agent?: AgentName) =>
+  pool.filter((c) => (c.pair ? Boolean(agent && c.roles?.includes(agent)) && !c.full : c.provider === provider && (c.id === own || c.models.includes(model))));
 
 /**
  * Where a subscription run on a paused connection can carry on: the subscription the queue would pick for
@@ -595,23 +614,7 @@ const vcsConn = (r: RepoRow) => {
   }
 };
 
-/**
- * The side lanes: connections with a limit of their own (Codex on a ChatGPT plan) that take the roles they
- * name whenever they have room. `free` is false while as many of its runs as it allows are unfinished (a paused
- * one counts) or its plan's usage holds it back; `stale` asks for a new usage reading.
- */
 const unfinishedOn = (connectionId: number) => one<{ n: number }>('SELECT COUNT(*) AS n FROM runs WHERE model_connection_id = ? AND ended_at IS NULL', connectionId)!.n;
-
-function sideLanes(s: Settings, now: number) {
-  return listConnections('model')
-    .filter((c) => !c.paused && c.status !== 'error' && modelsOf(c).limit && modelsOf(c).roles)
-    .map((c) => {
-      const provider = modelsOf(c);
-      const block = allowanceBlock(allowanceOf(c.id), s, now);
-      const busy = unfinishedOn(c.id) >= provider.limit!();
-      return { id: c.id, roles: provider.roles!(), model: (own: string | null) => provider.model!(own), free: !busy && !block, stale: !busy && block === 'Checking allowance' };
-    });
-}
 
 /** Every ticket Workshop could work on next, in order, each with the reason it's waiting (if any). */
 export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: { ignoreMode?: boolean } = {}): Candidate[] {
@@ -631,7 +634,6 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
   }
   const graph = priorityGraph();
   const active = activeRunIds();
-  const lanes = sideLanes(s, now);
   const out: (Candidate & { priority: number; repoPriority: number; boosted: boolean })[] = [];
   for (const t of rows) {
     const repo = repos.get(t.repo_id)!;
@@ -654,29 +656,20 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
     }
     let useConnection = conn;
     let model = cls.model;
-    let billing = cls.billing;
-    // A free side lane takes the run, whatever the agent is set to; allocate starts one and the rest go the usual way.
-    const lane = blockedBy ? undefined : lanes.find((l) => l.free && l.roles.includes(agent));
-    if (lane) {
-      useConnection = getConnection(lane.id);
-      model = lane.model(cls.model);
-      billing = 'subscription';
-    }
+    const billing = cls.billing;
     // API-billed agents use their connection's key, paused or not: pausing only manages subscriptions.
-    else if (!blockedBy && cls.billing === 'api') blockedBy = apiCapBlock(spentToday, s);
+    if (!blockedBy && cls.billing === 'api') blockedBy = apiCapBlock(spentToday, s);
     else if (!blockedBy) {
+      // Your subscriptions in your order, whoever provides them: the first that can take this run does, on its
+      // own model of the same class as the agent's.
       const subs = t.bypass_limits ? bypassPool : pool;
-      const pick = pickSubscription(offering(subs, conn!.provider, cls.model!, conn!.id));
+      const pick = pickSubscription(offering(subs, conn!.provider, cls.model!, conn!.id, agent));
       if (pick) {
         useConnection = getConnection(pick.id);
         blockedBy = pick.block;
+        model = subs.find((c) => c.id === pick.id)?.pair?.(cls.model) ?? cls.model;
       } else if (subs.some((c) => c.provider === conn!.provider)) blockedBy = `No Claude subscription that isn't paused offers ${cls.model}. Resume one on the Connections page`;
       else blockedBy = 'Every Claude subscription is paused. Resume one on the Connections page';
-    }
-    // An agent set to a one-at-a-time connection directly waits its turn there.
-    const limit = !blockedBy && !lane && useConnection ? modelsOf(useConnection).limit?.() : undefined;
-    if (limit !== undefined && unfinishedOn(useConnection!.id) >= limit) {
-      blockedBy = `${useConnection!.name} is running ${limit === 1 ? 'its one agent' : `its ${limit} agents`}`;
     }
     const size = agentSize(agent, parseLabels(labelsOf(t)), Boolean(t.ui));
     out.push({ ticket: t, repo, agent, mode, blockedBy, hostId: null, size, slot: null, modelConnectionId: useConnection?.id ?? null, model, billing, pushed: Boolean(t.push), prioritised: Boolean(t.prioritised), bypassLimits: Boolean(t.bypass_limits), prioritisedFor, after: [], unblocks: graph.unblocks(t, repo), boosted, priority: stepPriority(step), repoPriority: repo.priority });

@@ -22,7 +22,7 @@ const { allowanceBlock } = await import('../src/scheduler/gates.ts');
 const { config } = await import('../src/config.ts');
 const { initCrypto } = await import('../src/crypto.ts');
 const { all, initDb, one, run } = await import('../src/db.ts');
-const { createConnection, getConnection, reorderConnections, setBurndown, setConnectionPaused, setConnectionStatus, setLimits } = await import('../src/providers/index.ts');
+const { createConnection, getConnection, listConnections, reorderConnections, setBurndown, setConnectionPaused, setConnectionStatus, setLimits } = await import('../src/providers/index.ts');
 const { bus, publish } = await import('../src/events.ts');
 const { activity, getRun, readLog, runView } = await import('../src/runs.ts');
 const { sweepMedia } = await import('../src/media.ts');
@@ -5258,30 +5258,33 @@ describe('a side lane (Codex on a ChatGPT plan)', () => {
   });
   const candidate = () => buildQueue().find((c) => c.ticket.id === 1)!;
 
-  it('takes a run of a role it names when it is free, and leaves the others alone', () => {
+  const first = (...order: number[]) => reorderConnections([...order, ...listConnections('model').map((c: any) => c.id).filter((id: number) => !order.includes(id))]);
+  afterEach(() => first(ids.model));
+
+  it('is one more subscription in your order: first in line it takes the runs of the agents it names, on its model of the same class', () => {
     fresh(codex);
+    expect(candidate()).toMatchObject({ agent: 'code-review', modelConnectionId: ids.model, model: 'claude-sonnet-5-5' }); // Claude is first
+    first(codex);
     expect(candidate()).toMatchObject({ agent: 'code-review', modelConnectionId: codex, model: 'gpt-test', billing: 'subscription', blockedBy: null });
+    updateAgent('code-review', { model: 'claude-opus-5-5', modelConnectionId: ids.model });
+    expect(candidate()).toMatchObject({ modelConnectionId: codex, model: 'gpt-6.2-astra' });
     setLabels(label.size('m'), label.stage('design'));
-    expect(candidate().modelConnectionId).not.toBe(codex);
+    expect(candidate().modelConnectionId).not.toBe(codex); // not an agent it takes
   });
 
-  it('leaves the run to the agent’s own model while it is busy, unread or paused', () => {
-    expect(candidate()).toMatchObject({ modelConnectionId: ids.model, model: 'claude-sonnet-5-5', blockedBy: null }); // no usage reading yet
+  it('passes a run on to the next subscription while it is full or paused, and holds it while its usage is being read', () => {
+    first(codex);
+    expect(candidate()).toMatchObject({ modelConnectionId: codex, blockedBy: 'Checking allowance' }); // no usage reading yet
     fresh(codex);
     const other = run("INSERT INTO tickets (repo_id, number, node_id, title, body, url, author, state, labels, updated_at) SELECT repo_id, 99, 'n99', 'Other', '', 'u', author, 'open', '[]', updated_at FROM tickets WHERE id = 1");
     const busy = launch({ ticketId: Number(other.lastInsertRowid), agent: 'code-review', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: codex, model: 'gpt-test', billing: 'subscription' })!;
-    expect(candidate()).toMatchObject({ modelConnectionId: ids.model });
+    expect(candidate()).toMatchObject({ modelConnectionId: ids.model, model: 'claude-sonnet-5-5' });
+    run("UPDATE connections SET config = json_set(config, '$.slots', '2'), updated_at = updated_at + 1 WHERE id = ?", codex);
+    expect(candidate()).toMatchObject({ modelConnectionId: codex }); // room for two
     run("UPDATE runs SET status = 'succeeded', ended_at = ? WHERE id = ?", Date.now(), busy);
-    expect(candidate()).toMatchObject({ modelConnectionId: codex });
     setConnectionPaused(codex, true);
     expect(candidate()).toMatchObject({ modelConnectionId: ids.model });
     setConnectionPaused(codex, false);
-
-    // With room for two, a second run goes to it while the first is still going.
-    run("UPDATE runs SET status = 'running', ended_at = NULL WHERE id = ?", busy);
-    expect(candidate()).toMatchObject({ modelConnectionId: ids.model });
-    run("UPDATE connections SET config = json_set(config, '$.slots', '2'), updated_at = updated_at + 1 WHERE id = ?", codex);
-    expect(candidate()).toMatchObject({ modelConnectionId: codex });
     run('DELETE FROM tickets WHERE number = 99');
   });
 
