@@ -3,12 +3,12 @@ import { clearAlert, raiseAlert } from '../alerts.ts';
 import { allowanceOf, allowanceViews, apiSpendSince, closeWeeks, recordProbe, SAMPLE_RETENTION_MS } from '../allowance.ts';
 import { AGENT_SIZES, type AgentName, type AgentSize, type Billing, type HostView, type QueueItem, type Settings, type SyncProgress, type TicketOrder } from '../api-types.ts';
 import { config } from '../config.ts';
-import { all, run } from '../db.ts';
+import { all, one, run } from '../db.ts';
 import { sweepMedia } from '../media.ts';
 import { publish } from '../events.ts';
 import { readClaudeLine, type ClaudeRun } from '../providers/anthropic/index.ts';
 import { slotsBySize, type DockerConfig } from '../providers/docker/index.ts';
-import { environmentOf, getConnection, listConnections, modelsOf, setConnectionStatus } from '../providers/index.ts';
+import { environmentOf, getConnection, hasSubscription, listConnections, modelsOf, setConnectionStatus } from '../providers/index.ts';
 import { appendLog, deleteLog, getRun, RUNNING_SQL, type RunRow } from '../runs.ts';
 import { check } from '../http/util.ts';
 import { sweepExpiredTokens } from '../http/tokens.ts';
@@ -416,16 +416,37 @@ export async function mergeApproved(pushedOnly: boolean) {
   }
 }
 
-/** Every Claude subscription in your order that isn't paused, with the models it offers and what holds it back. */
+/**
+ * Every subscription in your order that isn't paused, with the models it offers and what holds it back. One with a
+ * limit of its own (Codex) also says which agents it takes (`roles`), whether it is at that limit (`full`), and
+ * which of its models stands in for an agent's own (`pair`).
+ */
 function subscriptions(s: Settings, now: number, ignoreLimits = false) {
   return listConnections('model')
     .filter((c) => !c.paused && modelsOf(c).billing().includes('subscription'))
-    .map((c) => ({ id: c.id, provider: c.provider, models: modelsOf(c).models().map((m) => m.id), block: allowanceBlock(allowanceOf(c.id), s, now, ignoreLimits), failing: probeFailing(c.id, now) }));
+    .map((c) => {
+      const provider = modelsOf(c);
+      const limit = provider.limit?.();
+      return {
+        id: c.id,
+        provider: c.provider,
+        models: provider.models().map((m) => m.id),
+        block: allowanceBlock(allowanceOf(c.id), s, now, ignoreLimits),
+        failing: probeFailing(c.id, now),
+        roles: provider.roles?.() ?? null,
+        full: limit !== undefined && unfinishedOn(c.id) >= limit,
+        pair: provider.model ? (own: string | null) => provider.model!(own) : null,
+      };
+    });
 }
 
-/** The subscriptions that can run `model` for `provider`. The agent's own connection (`own`) counts as offering its model. */
-const offering = (pool: ReturnType<typeof subscriptions>, provider: string, model: string, own?: number) =>
-  pool.filter((c) => c.provider === provider && (c.id === own || c.models.includes(model)));
+/**
+ * The subscriptions that can take a run of `agent` set to `model` on `provider`. One of that provider counts when it
+ * offers the model (the agent's own connection, `own`, always does). One that pairs models (Codex) counts for the
+ * agents it takes, while it has room: it is passed over when full, so the run goes to the next in your order.
+ */
+const offering = (pool: ReturnType<typeof subscriptions>, provider: string, model: string, own?: number, agent?: AgentName) =>
+  pool.filter((c) => (c.pair ? Boolean(agent && c.roles?.includes(agent)) && !c.full : c.provider === provider && (c.id === own || c.models.includes(model))));
 
 /**
  * Where a subscription run on a paused connection can carry on: the subscription the queue would pick for
@@ -591,6 +612,8 @@ const vcsConn = (r: RepoRow) => {
   }
 };
 
+const unfinishedOn = (connectionId: number) => one<{ n: number }>('SELECT COUNT(*) AS n FROM runs WHERE model_connection_id = ? AND ended_at IS NULL', connectionId)!.n;
+
 /** Every ticket Workshop could work on next, in order, each with the reason it's waiting (if any). */
 export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: { ignoreMode?: boolean } = {}): Candidate[] {
   const hosts = hostLoads();
@@ -630,19 +653,24 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
       blockedBy = `${conn!.name} has no ${cls.billing === 'api' ? 'API key' : 'subscription token'} for ${name}`;
     }
     let useConnection = conn;
+    let model = cls.model;
+    const billing = cls.billing;
     // API-billed agents use their connection's key, paused or not: pausing only manages subscriptions.
     if (!blockedBy && cls.billing === 'api') blockedBy = apiCapBlock(spentToday, s);
     else if (!blockedBy) {
+      // Your subscriptions in your order, whoever provides them: the first that can take this run does, on its
+      // own model of the same class as the agent's.
       const subs = t.bypass_limits ? bypassPool : pool;
-      const pick = pickSubscription(offering(subs, conn!.provider, cls.model!, conn!.id));
+      const pick = pickSubscription(offering(subs, conn!.provider, cls.model!, conn!.id, agent));
       if (pick) {
         useConnection = getConnection(pick.id);
         blockedBy = pick.block;
+        model = subs.find((c) => c.id === pick.id)?.pair?.(cls.model) ?? cls.model;
       } else if (subs.some((c) => c.provider === conn!.provider)) blockedBy = `No Claude subscription that isn't paused offers ${cls.model}. Resume one on the Connections page`;
       else blockedBy = 'Every Claude subscription is paused. Resume one on the Connections page';
     }
     const size = agentSize(agent, parseLabels(labelsOf(t)), Boolean(t.ui));
-    out.push({ ticket: t, repo, agent, mode, blockedBy, hostId: null, size, slot: null, modelConnectionId: useConnection?.id ?? null, model: cls.model, billing: cls.billing, pushed: Boolean(t.push), prioritised: Boolean(t.prioritised), bypassLimits: Boolean(t.bypass_limits), prioritisedFor, after: [], unblocks: graph.unblocks(t, repo), boosted, priority: stepPriority(step), repoPriority: repo.priority });
+    out.push({ ticket: t, repo, agent, mode, blockedBy, hostId: null, size, slot: null, modelConnectionId: useConnection?.id ?? null, model, billing, pushed: Boolean(t.push), prioritised: Boolean(t.prioritised), bypassLimits: Boolean(t.bypass_limits), prioritisedFor, after: [], unblocks: graph.unblocks(t, repo), boosted, priority: stepPriority(step), repoPriority: repo.priority });
   }
   // Hosts come last: a borrower leaves a larger pool to a larger ready candidate that could use it.
   // allocate rebuilds the queue after every start, so the borrower gets whatever is left.
@@ -703,17 +731,19 @@ export function probeAllowance(connectionId: number, force = false) {
 
 async function readAllowance(connectionId: number) {
   const conn = getConnection(connectionId);
-  if (!conn?.secret.oauthToken) throw new Error('This Claude connection has no subscription token.');
+  if (!hasSubscription(conn)) throw new Error('This Claude connection has no subscription token.');
   const hosts = listConnections('environment');
   const host = hosts.find((h) => h.status === 'ok') ?? hosts[0];
   if (!host) throw new Error('Add an agent host first: Workshop checks your allowance by briefly running Claude Code on one.');
   try {
     const env = environmentOf(host);
     await env.ensureImage(config.agentImage);
+    const own = modelsOf(conn).step?.('probe');
     const id = await env.start({
       image: config.agentImage,
       cmd: ['usage-probe'],
-      env: modelsOf(conn).launchEnv('subscription'),
+      ...own,
+      env: { ...modelsOf(conn).launchEnv('subscription'), ...own?.env },
       labels: { 'workshop.instance': config.instance, 'workshop.probe': String(connectionId) },
     });
     const claude: ClaudeRun = {};
@@ -740,7 +770,7 @@ async function readAllowance(connectionId: number) {
   } catch (e) {
     probeFailedAt.set(connectionId, Date.now());
     const reason = (e as Error).message.replace(/\.+$/, '');
-    raiseAlert('warning', 'allowance-probe', `Couldn't read your Claude usage (${conn.name}): ${reason}. Subscription launches wait until this works.`, `model:${connectionId}`);
+    raiseAlert('warning', 'allowance-probe', `Couldn't read your ${conn.provider === 'openai' ? 'ChatGPT' : 'Claude'} usage (${conn.name}): ${reason}. Subscription launches wait until this works.`, `model:${connectionId}`);
     throw e;
   }
 }

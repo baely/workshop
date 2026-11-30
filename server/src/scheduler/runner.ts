@@ -326,7 +326,9 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
     });
     Object.assign(files, mediaFiles(t.id));
   }
-  return { cmd: ['run'], env, files };
+  // An agent that isn't Claude Code (Codex) runs through its provider's own command, on the same files.
+  const own = modelsOf(model).step?.('run');
+  return own ? { ...own, env: { ...env, ...own.env }, files } : { cmd: ['run'], env, files };
 }
 
 async function publishSpec(ctx: Ctx) {

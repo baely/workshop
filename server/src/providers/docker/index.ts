@@ -210,12 +210,16 @@ export class DockerEnvironment implements Environment {
   async start(spec: StepSpec) {
     const container = await this.docker.createContainer({
       Image: spec.image,
+      Entrypoint: spec.entrypoint,
       Cmd: spec.cmd,
       Env: Object.entries(spec.env).map(([k, v]) => `${k}=${v}`),
       Labels: spec.labels,
       HostConfig: {
         Init: true,
-        Mounts: spec.volume ? [{ Type: 'volume', Source: spec.volume, Target: '/work' }] : [],
+        Mounts: [
+          ...(spec.volume ? [{ Type: 'volume' as const, Source: spec.volume, Target: '/work' }] : []),
+          ...(spec.mounts ?? []).map((m) => ({ Type: 'volume' as const, Source: m.volume, Target: m.target })),
+        ],
         NanoCpus: spec.cpus ? Math.round(spec.cpus * 1e9) : undefined,
         Memory: spec.memoryMb ? Math.round(spec.memoryMb * 1048576) : undefined,
       },
