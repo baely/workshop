@@ -19,6 +19,11 @@ case "${1:-}" in
     git config user.email "$GIT_EMAIL"
     if git rev-parse --verify --quiet "refs/remotes/origin/$BRANCH" >/dev/null; then
       git checkout -q -f -B "$BRANCH" "origin/$BRANCH"
+      # Pick up fixes pushed to the base since the branch started. A conflict is left for the Merge agent.
+      if [ -n "${MERGE_BASE:-}" ] && ! git merge -q --no-edit "origin/$BASE_BRANCH"; then
+        git merge --abort
+        echo "origin/$BASE_BRANCH conflicts with $BRANCH; carrying on without it."
+      fi
     else
       git checkout -q -f -B "$BRANCH" "origin/$BASE_BRANCH"
     fi

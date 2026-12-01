@@ -156,7 +156,7 @@ export interface VcsHost {
   merge(repo: RepoRef, number: number): Promise<{ merged: boolean; message?: string }>;
   /** How `branch` stands against the default branch, with the first line of each of its own commits, oldest first. */
   branchState(repo: RepoRef, branch: string): Promise<BranchState>;
-  /** Files and lines changed between two commits, from where they diverged. Optional: not every host can say. */
+  /** Files and lines changed on `head` since it left `base`. Optional: not every host can say. */
   diffStats?(repo: RepoRef, base: string, head: string): Promise<{ files: number; additions: number; deletions: number }>;
   /** Merge the default branch into `branch` server-side. */
   mergeDefaultInto(repo: RepoRef, branch: string): Promise<'merged' | 'conflict'>;

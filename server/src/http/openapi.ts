@@ -137,6 +137,7 @@ const schemas: Record<string, Schema> = {
       backlog: ref('BacklogProjection'),
     }),
   }),
+  DiffStats: object({ files: int, additions: int, deletions: int }),
   TicketTotals: object({
     ticketId: int,
     ticket: str,
@@ -158,7 +159,7 @@ const schemas: Record<string, Schema> = {
     turns: nullable(int),
     firstStartedAt: int,
     lastEndedAt: nullable(int),
-    diff: nullable(object({ files: int, additions: int, deletions: int })),
+    diff: nullable(ref('DiffStats')),
   }),
   RunView: object({
     id: str,
@@ -193,7 +194,7 @@ const schemas: Record<string, Schema> = {
     stepStartedAt: nullable(int),
     publishRetryAt: nullable(int),
     turns: nullable(int),
-    diff: nullable(object({ files: int, additions: int, deletions: int })),
+    diff: nullable(ref('DiffStats')),
   }),
   TicketRef: object({ ref: str, ticketId: nullable(int) }),
   TicketView: object({
@@ -499,7 +500,7 @@ const paths: Record<string, Record<string, Op>> = {
       errors: [403],
     },
   },
-  '/ticket-totals': { get: { summary: 'One line per ticket agents have worked on: what its runs added up to and its final diff. Newest work first.', ok: array(ref('TicketTotals')) } },
+  '/ticket-totals': { get: { summary: 'One line per ticket agents have worked on, finished ones included: what its runs added up to and its final diff. Newest work first.', ok: array(ref('TicketTotals')) } },
   '/runs': { get: { summary: 'Agent runs, newest first.', query: { ticket: 'Only runs for this ticket id.' }, ok: array(ref('RunView')) } },
   '/runs/{id}': { get: { summary: 'One run.', params: ['id'], ok: ref('RunView'), errors: [404] } },
   '/runs/{id}/stop': { post: { summary: 'Stops a run.', params: ['id'], ok: ref('RunView'), errors: [403, 404] } },

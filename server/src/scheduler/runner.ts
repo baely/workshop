@@ -246,6 +246,8 @@ async function prepareSpec(ctx: Ctx) {
       CLEAN_URL: access.cleanUrl,
       BRANCH: branchOf(ctx.ticket),
       BASE_BRANCH: ctx.repo.default_branch,
+      // Reviewers judge the change as it was made, not a merge of the base into it.
+      MERGE_BASE: ctx.run.agent === 'code-review' || ctx.run.agent === 'design-review' ? '' : '1',
       GIT_NAME: access.name,
       GIT_EMAIL: access.email,
     },
@@ -528,7 +530,12 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
       // counting from the last thing the agent said: a task that wakes it starts the wait again, and one that
       // never ends (a server left running) doesn't hold the slot.
       // Also after a re-attach: a container that never exited is still holding the slot.
-      if (claude.result) {
+      // Once a new turn starts after the result, wait for that turn's own result: stopping it mid-way would publish the stale one.
+      if (claude.superseded && lingering) {
+        clearTimeout(lingering);
+        lingering = undefined;
+      }
+      if (claude.result && !claude.superseded) {
         const wait = claude.backgroundTasks?.length ? RESULT_TASKS_GRACE_MS : RESULT_GRACE_MS;
         const spoke = claude.result !== lastResult || text.startsWith('{"type":"assistant"');
         if (lingering && (wait !== lingeringFor || (spoke && wait === RESULT_TASKS_GRACE_MS))) {

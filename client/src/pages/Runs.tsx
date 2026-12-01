@@ -3,6 +3,7 @@ import type { RunView } from '../../../server/src/api-types.ts';
 import { useApi, useNow } from '../api.ts';
 import { ErrorNote, Status } from '../components/ui.tsx';
 import { AGENT_LABEL, clock, duration, money, runStatus, tokens } from '../format.ts';
+import { diffText } from './TicketTotals.tsx';
 
 export function Runs() {
   const { data, error } = useApi<RunView[]>('/runs', ['runs', 'activity']);
@@ -26,7 +27,7 @@ export function Runs() {
                 <th>Took</th>
                 <th>Turns</th>
                 <th>Usage</th>
-                <th title="The ticket's branch against the default branch after this run">Changes</th>
+                <th title="The ticket's branch against the default branch after this run's push">Changes</th>
               </tr>
             </thead>
             <tbody>
@@ -52,9 +53,9 @@ export function Runs() {
                   <td className="small">{r.turns ?? '–'}</td>
                   <td className="small muted">
                     {tokens((r.inputTokens ?? 0) + (r.outputTokens ?? 0) || null)}
-                    {r.costUsd ? <div title="At API prices">{money(r.costUsd)}</div> : null}
+                    {r.costUsd ? <div title={r.billing === 'api' ? undefined : 'At API prices'}>{money(r.costUsd)}</div> : null}
                   </td>
-                  <td className="small">{r.diff ? `+${r.diff.additions} −${r.diff.deletions} · ${r.diff.files} ${r.diff.files === 1 ? 'file' : 'files'}` : '–'}</td>
+                  <td className="small">{diffText(r.diff)}</td>
                 </tr>
               ))}
             </tbody>

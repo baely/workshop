@@ -1,8 +1,7 @@
 import { one, run } from './db.ts';
 
-// Figures about a run that Workshop works out as it goes: how many turns the agent took and how much it changed.
-// They live in their own table, created in initDb rather than by a numbered migration, so this stays apart from
-// the schema's version history.
+// Figures about a run that Workshop works out as it goes: how many turns the agent took and how much the ticket's
+// branch had changed once it pushed.
 
 export interface RunStats {
   turns: number | null;
