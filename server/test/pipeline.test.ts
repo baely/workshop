@@ -442,6 +442,17 @@ describe('runner', () => {
     expect(getTicket(1)!.handoff).toBeNull();
   });
 
+  it('a command killed for memory fails the run only when the agent left no result', async () => {
+    const oom = (run: string[]) => {
+      fake.env = new FakeEnv({ prepare: ['ok'], run, publish: [line({ before: 'aaa', after: 'aaa', ahead: 0 })] });
+      fake.env.wait = async () => ({ running: false, exitCode: 0, oomKilled: true });
+      return settle(go());
+    };
+    // It finished with a result: the run goes on to publish (and fails there, on a branch with no commits).
+    expect(await oom([result({ outcome: 'done', summary: 'Nothing to do.' })])).toMatchObject({ status: 'failed', error: expect.stringMatching(/without committing/) });
+    expect(await oom([])).toMatchObject({ status: 'failed', error: expect.stringMatching(/^Ran out of memory/) });
+  });
+
   const rescueBranch = 'workshop/1-x-unmerged-abc1234';
   const rescued = async () => {
     fake.env = new FakeEnv({
