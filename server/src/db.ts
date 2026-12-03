@@ -332,6 +332,10 @@ export const MIGRATIONS = [
   );
   `,
   `ALTER TABLE repos ADD COLUMN any_author INTEGER NOT NULL DEFAULT 0; -- work on tickets whoever opened them, not only the authors in Settings`,
+  `
+  ALTER TABLE repos ADD COLUMN additional TEXT NOT NULL DEFAULT '[]'; -- JSON: other repositories its agents get beside it, [{ repo, access: read | write }]
+  ALTER TABLE tickets ADD COLUMN also_prs TEXT NOT NULL DEFAULT '[]'; -- JSON: pull requests opened for the ticket in additional repositories, [{ repo, number, url }]
+  `,
 ];
 
 export let db: DatabaseSync;

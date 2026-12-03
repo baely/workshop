@@ -79,6 +79,11 @@ export function Ticket() {
               Pull request #{t.prNumber}
             </a>
           )}
+          {t.alsoPrs.map((p) => (
+            <a key={p.url} href={p.url} target="_blank" rel="noreferrer" title="Opened in an additional repository. Workshop leaves merging it to you.">
+              {p.repo}#{p.number}
+            </a>
+          ))}
           {media.length > 0 && <Link to={`/tickets/${t.id}/media`}>Screenshots ({media.length})</Link>}
         </div>
         {t.dependsOn.length > 0 && (

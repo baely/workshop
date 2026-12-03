@@ -278,6 +278,61 @@ describe('runner', () => {
     expect(allowanceOf(ids.model).fiveHour).toEqual({ pct: 44, resetsAt: 1791897000_000 });
   });
 
+  it('gives agents the additional repositories, pushes the ones they changed and opens a pull request there', async () => {
+    const app = getRepo(1)!;
+    const add = (name: string) => run("INSERT INTO repos (vcs_connection_id, ticket_connection_id, full_name, default_branch, url, enabled) VALUES (?, ?, ?, 'trunk', 'u', 0)", app.vcs_connection_id, app.ticket_connection_id, name);
+    add('me/lib');
+    add('me/docs');
+    run('UPDATE repos SET additional = ? WHERE id = 1', JSON.stringify([{ repo: 'me/lib', access: 'write' }, { repo: 'me/docs', access: 'read' }, { repo: 'me/gone', access: 'write' }]));
+    fake.vcs.openPullRequest = vi.fn(async (repo: { fullName: string }) => ({ number: repo.fullName === 'me/lib' ? 12 : 7, url: `https://github.com/${repo.fullName}/pull/${repo.fullName === 'me/lib' ? 12 : 7}` }));
+    try {
+      fake.env = new FakeEnv({
+        prepare: ['ok'],
+        run: [result({ outcome: 'done', summary: 'Added a dark theme.' })],
+        publish: [line({ also: 'me/lib', ahead: 2, after: 'abc' }), line({ before: '', after: 'def5678', ahead: 1 })],
+      });
+      const r = await settle(go());
+      expect(r.status, r.error ?? '').toBe('succeeded');
+      const prepare = fake.env.spec('prepare')!;
+      expect(prepare.entrypoint?.slice(0, 2)).toEqual(['bash', '-c']);
+      // A repository removed from the connection since it was chosen is left out.
+      expect(prepare.env.ALSO).toBe('lib\thttps://x-access-token:READ@github.com/me/lib.git\thttps://github.com/me/lib.git\ttrunk\t1\ndocs\thttps://x-access-token:READ@github.com/me/docs.git\thttps://github.com/me/docs.git\ttrunk\t0');
+      // Only the ones agents may change are pushed.
+      expect(fake.env.spec('publish')!.env.ALSO_PUSH).toBe('lib\tme/lib\thttps://x-access-token:WRITE@github.com/me/lib.git\ttrunk');
+      const agent = fake.env.spec('run')!;
+      expect(JSON.stringify(agent.env)).not.toMatch(/READ|WRITE|x-access-token/);
+      const system = agent.files!['.workshop/system.md'] as string;
+      expect(system).toContain('/work/also/lib (me/lib, base `origin/trunk`): you may change it.');
+      expect(system).toContain('/work/also/docs (me/docs, at `origin/trunk`): read only.');
+      // The pull request in the other repository is opened with the push, and left to the owner.
+      expect(fake.vcs.openPullRequest).toHaveBeenCalledTimes(1);
+      expect(fake.vcs.openPullRequest).toHaveBeenCalledWith(
+        expect.objectContaining({ fullName: 'me/lib', defaultBranch: 'trunk' }),
+        expect.objectContaining({ branch: 'workshop/3-add-dark-mode', title: 'Add dark mode', body: expect.stringMatching(/^Added a dark theme\.\n\nPart of me\/app#3\.[\s\S]*doesn't merge this pull request/) }),
+      );
+      expect(JSON.parse(getTicket(1)!.also_prs)).toEqual([{ repo: 'me/lib', number: 12, url: 'https://github.com/me/lib/pull/12' }]);
+      expect(fake.tickets.comment).toHaveBeenCalledWith(expect.anything(), 3, expect.stringContaining('Workshop also opened [me/lib#12](https://github.com/me/lib/pull/12) for this ticket.'));
+
+      // The reviewer gets them too, pushes nothing, and the ticket's own pull request names the other one.
+      const { r: reviewed, env } = await review();
+      expect(reviewed.status, reviewed.error ?? '').toBe('succeeded');
+      expect(env.spec('prepare')!.env.ALSO).toContain('lib\t');
+      expect(env.spec('run')!.files!['.workshop/system.md']).toContain("/work/also/lib (me/lib, base `origin/trunk`): on branch `workshop/3-add-dark-mode`, which holds this ticket's changes there");
+      expect(fake.vcs.openPullRequest).toHaveBeenCalledTimes(2);
+      expect(fake.vcs.openPullRequest).toHaveBeenLastCalledWith(expect.objectContaining({ fullName: 'me/app' }), expect.objectContaining({ body: expect.stringContaining('**Also changes:** [me/lib#12](https://github.com/me/lib/pull/12) (merged separately)') }));
+
+      // A rework pushes more commits there: the pull request exists, so nothing new is opened.
+      run("UPDATE tickets SET labels = ? WHERE id = 1", JSON.stringify([label.size('s'), label.stage('implement')]));
+      fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'More.' })], publish: [line({ also: 'me/lib', ahead: 3, after: 'abd' }), line({ before: 'def5678', after: 'fff', ahead: 2 })] });
+      expect((await settle(go())).status).toBe('succeeded');
+      expect(fake.vcs.openPullRequest).toHaveBeenCalledTimes(2);
+    } finally {
+      run("UPDATE repos SET additional = '[]' WHERE id = 1");
+      run("UPDATE tickets SET also_prs = '[]' WHERE id = 1");
+      run("DELETE FROM repos WHERE full_name IN ('me/lib', 'me/docs')");
+    }
+  });
+
   it('records each change in subscription usage during a run, at most every 30 seconds', async () => {
     const rate = (five: number, seven = 0.07) =>
       line({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', unifiedWindows: { five_hour: { utilization: five, resetsAt: 1791897000 }, seven_day: { utilization: seven, resetsAt: 1792087200 } } } });

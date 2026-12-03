@@ -22,6 +22,7 @@ const view = (over: Partial<TicketView> = {}): TicketView => ({
   branch: null,
   prNumber: null,
   prUrl: null,
+  alsoPrs: [],
   prStatus: null,
   activeRunId: null,
   attention: null,

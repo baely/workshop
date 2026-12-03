@@ -4,14 +4,15 @@ import { api, useApi } from '../../../api.ts';
 import { Icon } from '../../components/Icon.tsx';
 import { Empty, ErrorNote, Field, Panel, Status, Switch, Tag } from '../../components/ui.tsx';
 import { repoChanges, type RepoDraft } from '../../../repo-settings.ts';
+import { AdditionalRepos } from '../../../components/AdditionalRepos.tsx';
 
-function RepoRow({ repo, onChange }: { repo: RepoView; onChange: (id: number, body: object) => Promise<unknown> }) {
+function RepoRow({ repo, others, onChange }: { repo: RepoView; others: string[]; onChange: (id: number, body: object) => Promise<unknown> }) {
   const [enabling, setEnabling] = useState<boolean | null>(null);
   const toggle = (enabled: boolean) => {
     setEnabling(enabled);
     onChange(repo.id, { enabled }).finally(() => setEnabling(null));
   };
-  const saved = (): RepoDraft => ({ selection: repo.selection, priority: String(repo.priority), image: repo.image ?? '', mergeWithoutReview: repo.mergeWithoutReview, pushToDefault: repo.pushToDefault, raiseTickets: repo.raiseTickets, reworkOn: repo.reworkOn, anyAuthor: repo.anyAuthor });
+  const saved = (): RepoDraft => ({ selection: repo.selection, priority: String(repo.priority), image: repo.image ?? '', mergeWithoutReview: repo.mergeWithoutReview, pushToDefault: repo.pushToDefault, raiseTickets: repo.raiseTickets, reworkOn: repo.reworkOn, anyAuthor: repo.anyAuthor, additional: repo.additional });
   const [draft, setDraft] = useState(saved);
   const [saving, setSaving] = useState(false);
   const changes = repoChanges(repo, draft);
@@ -43,6 +44,7 @@ function RepoRow({ repo, onChange }: { repo: RepoView; onChange: (id: number, bo
           {repo.enabled && repo.pushToDefault && <Tag>Pushes to {repo.defaultBranch}</Tag>}
           {repo.enabled && repo.raiseTickets && <Tag>Raises tickets</Tag>}
           {repo.enabled && repo.anyAuthor && <Tag tone="attention">Tickets from anyone</Tag>}
+          {repo.enabled && repo.additional.length > 0 && <Tag>Works with {repo.additional.map((a) => a.repo.split('/')[1]).join(', ')}</Tag>}
           {enabling !== null && <span className="spinner" role="status" aria-label={enabling ? 'Turning on' : 'Turning off'} />}
         </div>
         {repo.enabled && enabling === null && (
@@ -85,6 +87,12 @@ function RepoRow({ repo, onChange }: { repo: RepoView; onChange: (id: number, bo
               <input className="mono" placeholder="Standard agent image" value={draft.image} onChange={(e) => setDraft({ ...draft, image: e.target.value })} />
             </Field>
           </div>
+          <Field
+            label="Additional repositories"
+            hint="Other repositories this one's agents get beside it, for work that spans them. Workshop takes no tickets from them through this. Where agents may change one, Workshop pushes the ticket's branch there and opens a pull request, which you merge yourself: Workshop doesn't merge it or act on its reviews."
+          >
+            <AdditionalRepos value={draft.additional} options={others} onChange={(additional) => setDraft({ ...draft, additional })} />
+          </Field>
           <div className="checks">
             <label className="check" title="Merges each pull request as soon as GitHub allows it, without waiting for your approval. Make CI a required status check first.">
               <input type="checkbox" checked={draft.mergeWithoutReview} onChange={(e) => setDraft({ ...draft, mergeWithoutReview: e.target.checked })} />
@@ -153,6 +161,7 @@ export function Repositories() {
   const update = (id: number, body: object) => api(`/repos/${id}`, { method: 'PUT', body }).then(reload, (e: Error) => setActionError(e.message));
   const shown = (data ?? []).filter((r) => r.fullName.toLowerCase().includes(query.toLowerCase()));
 
+  const othersOf = (r: RepoView) => (data ?? []).filter((o) => o.connectionId === r.connectionId && o.id !== r.id).map((o) => o.fullName);
   const on = shown.filter((r) => r.enabled);
   const off = shown.filter((r) => !r.enabled);
   return (
@@ -174,7 +183,7 @@ export function Repositories() {
         <Panel title="Working on" count={on.length}>
           <ul className="list">
             {on.map((r) => (
-              <RepoRow key={r.id} repo={r} onChange={update} />
+              <RepoRow key={r.id} repo={r} others={othersOf(r)} onChange={update} />
             ))}
           </ul>
         </Panel>
@@ -183,7 +192,7 @@ export function Repositories() {
         <Panel title="Available" count={off.length}>
           <ul className="list">
             {off.map((r) => (
-              <RepoRow key={r.id} repo={r} onChange={update} />
+              <RepoRow key={r.id} repo={r} others={othersOf(r)} onChange={update} />
             ))}
           </ul>
         </Panel>

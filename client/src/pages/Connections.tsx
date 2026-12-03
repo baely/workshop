@@ -4,6 +4,7 @@ import type { ConnectionKind, ConnectionView, FieldDef, Installation, ProviderIn
 import { api, useApi } from '../api.ts';
 import { ErrorNote, Modal, Panel, Status } from '../components/ui.tsx';
 import { repoChanges, type RepoDraft } from '../repo-settings.ts';
+import { AdditionalRepos } from '../components/AdditionalRepos.tsx';
 
 const SECTIONS: { kind: ConnectionKind; title: string; blurb: string }[] = [
   { kind: 'vcs', title: 'Code host', blurb: 'Where your code lives. Workshop acts through its own GitHub App.' },
@@ -301,13 +302,13 @@ function GitHubSetup({ onExisting }: { onExisting: () => void }) {
   );
 }
 
-function RepoRow({ repo, onChange }: { repo: RepoView; onChange: (id: number, body: object) => Promise<unknown> }) {
+function RepoRow({ repo, others, onChange }: { repo: RepoView; others: string[]; onChange: (id: number, body: object) => Promise<unknown> }) {
   const [enabling, setEnabling] = useState<boolean | null>(null);
   const toggle = (enabled: boolean) => {
     setEnabling(enabled);
     onChange(repo.id, { enabled }).finally(() => setEnabling(null));
   };
-  const saved = (): RepoDraft => ({ selection: repo.selection, priority: String(repo.priority), image: repo.image ?? '', mergeWithoutReview: repo.mergeWithoutReview, raiseTickets: repo.raiseTickets, pushToDefault: repo.pushToDefault, reworkOn: repo.reworkOn, anyAuthor: repo.anyAuthor });
+  const saved = (): RepoDraft => ({ selection: repo.selection, priority: String(repo.priority), image: repo.image ?? '', mergeWithoutReview: repo.mergeWithoutReview, raiseTickets: repo.raiseTickets, pushToDefault: repo.pushToDefault, reworkOn: repo.reworkOn, anyAuthor: repo.anyAuthor, additional: repo.additional });
   const [draft, setDraft] = useState(saved);
   const [saving, setSaving] = useState(false);
   const changes = repoChanges(repo, draft);
@@ -387,6 +388,10 @@ function RepoRow({ repo, onChange }: { repo: RepoView; onChange: (id: number, bo
               <span className="muted">Image</span>
               <input className="mono" style={{ width: 300 }} placeholder="Standard agent image" value={draft.image} onChange={(e) => setDraft({ ...draft, image: e.target.value })} />
             </label>
+            <div className="stack small" title="Other repositories this one's agents get beside it, for work that spans them. Where agents may change one, Workshop opens a pull request there and leaves merging it to you.">
+              <span className="muted">Additional repositories</span>
+              <AdditionalRepos value={draft.additional} options={others} onChange={(additional) => setDraft({ ...draft, additional })} />
+            </div>
             <button className="primary" disabled={!dirty || saving}>
               {saving ? 'Saving…' : 'Save changes'}
             </button>
@@ -460,7 +465,7 @@ function Repos() {
       {shown.length ? (
         <ul className="list">
           {shown.map((r) => (
-            <RepoRow key={r.id} repo={r} onChange={update} />
+            <RepoRow key={r.id} repo={r} others={(data ?? []).filter((o) => o.connectionId === r.connectionId && o.id !== r.id).map((o) => o.fullName)} onChange={update} />
           ))}
         </ul>
       ) : (

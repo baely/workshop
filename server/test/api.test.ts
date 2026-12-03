@@ -614,6 +614,35 @@ describe('send back for rework on', () => {
   });
 });
 
+describe('additional repositories', () => {
+  it('saves other repositories on the same connection, each to read or to change, and rejects anything else', async () => {
+    const add = (name: string, conn = 1) => Number(run("INSERT INTO repos (vcs_connection_id, full_name, default_branch, url, enabled) VALUES (?, ?, 'main', 'u', 0)", conn, name).lastInsertRowid);
+    const id = add('me/primary');
+    add('me/lib');
+    add('other/lib');
+    const put = (additional: unknown) => request(app).put(`/api/repos/${id}`).set('cookie', cookie).send({ additional });
+    const repos = await request(app).get('/api/repos').set('cookie', cookie);
+    expect(repos.body.find((r: { id: number }) => r.id === id).additional).toEqual([]);
+
+    const ok = await put([{ repo: 'me/lib', access: 'write', extra: 'dropped' }]);
+    expect(ok.status).toBe(200);
+    expect(ok.body.additional).toEqual([{ repo: 'me/lib', access: 'write' }]);
+
+    for (const [bad, error] of [
+      [[{ repo: 'me/unknown', access: 'read' }], 'An additional repository must be another repository on the same GitHub connection.'],
+      [[{ repo: 'me/primary', access: 'read' }], 'An additional repository must be another repository on the same GitHub connection.'],
+      [[{ repo: 'me/lib', access: 'admin' }], 'Choose "read" or "write" for each additional repository.'],
+      [[{ repo: 'me/lib', access: 'read' }, { repo: 'other/lib', access: 'read' }], 'Two additional repositories have the same name. Agents get each in a folder named after it, so choose one.'],
+      ['me/lib', 'Choose at most 5 additional repositories.'],
+    ] as const) {
+      const res = await put(bad);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe(error);
+    }
+    expect((await put([])).body.additional).toEqual([]);
+  });
+});
+
 describe('Set up agent image', () => {
   it('opens a ticket for an agent, nominated when the repository needs that, and only one at a time', async () => {
     const conn = Number(run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('tickets', 'github', 'Issues img', '{}', '', 'ok', 0, 0)").lastInsertRowid);

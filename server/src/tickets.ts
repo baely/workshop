@@ -1,3 +1,4 @@
+import { additionalOf, alsoPrsOf } from './additional.ts';
 import type { DependencyGraph, DependencyNode, Push, RepoSelection, RepoView, ReworkOn, TicketRefView, TicketView, Topic } from './api-types.ts';
 import { all, one, run } from './db.ts';
 import { bus, publish } from './events.ts';
@@ -29,6 +30,8 @@ export interface RepoRow {
   push_to_default: number;
   rework_on: ReworkOn;
   merge_warning: string | null;
+  /** JSON: `AdditionalRepo[]`. */
+  additional: string;
 }
 
 export interface TicketRow {
@@ -45,6 +48,8 @@ export interface TicketRow {
   branch: string | null;
   pr_number: number | null;
   pr_url: string | null;
+  /** JSON: `AlsoPr[]`. */
+  also_prs: string;
   pr_status: string | null;
   failures: number;
   blocked_by: string;
@@ -289,6 +294,7 @@ export function repoView(r: RepoRow): RepoView {
     anyAuthor: Boolean(r.any_author),
     pushToDefault: Boolean(r.push_to_default),
     reworkOn: r.rework_on,
+    additional: additionalOf(r),
   };
 }
 
@@ -424,6 +430,7 @@ export function ticketView(t: TicketRow, repo: RepoRow, graph: PriorityGraph = p
     branch: t.branch,
     prNumber: t.pr_number,
     prUrl: t.pr_url,
+    alsoPrs: alsoPrsOf(t),
     prStatus: t.pr_status,
     activeRunId: activeRun,
     attention,

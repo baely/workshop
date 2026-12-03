@@ -80,6 +80,19 @@ export interface TestResult {
 /** Which of a repository's tickets Workshop works on: all open ones, or only those labelled workshop/nominated. */
 export type RepoSelection = 'all' | 'nominated';
 
+/** Another repository a repository's agents get beside their own. `write`: they may change it, and Workshop opens a pull request there. */
+export interface AdditionalRepo {
+  repo: string;
+  access: 'read' | 'write';
+}
+
+/** A pull request Workshop opened in an additional repository for a ticket. Workshop leaves it to the owner. */
+export interface AlsoPr {
+  repo: string;
+  number: number;
+  url: string;
+}
+
 export interface RepoView {
   id: number;
   connectionId: number;
@@ -104,6 +117,8 @@ export interface RepoView {
   pushToDefault: boolean;
   /** The lowest code review severity that sends a ticket back to design or implementation. */
   reworkOn: ReworkOn;
+  /** Other repositories this one's agents get beside it, to read or to change. */
+  additional: AdditionalRepo[];
 }
 
 /** The lowest code review severity that sends a ticket back for rework. */
@@ -180,6 +195,8 @@ export interface TicketView {
   branch: string | null;
   prNumber: number | null;
   prUrl: string | null;
+  /** Pull requests Workshop opened for this ticket in the repository's additional repositories. */
+  alsoPrs: AlsoPr[];
   prStatus: string | null;
   activeRunId: string | null;
   /** Why the ticket is waiting on you, or null when it isn't. */

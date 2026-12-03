@@ -215,6 +215,7 @@ const schemas: Record<string, Schema> = {
     branch: nullable(str),
     prNumber: nullable(int),
     prUrl: nullable(str),
+    alsoPrs: array(object({ repo: str, number: int, url: str })),
     prStatus: nullable(str),
     activeRunId: nullable(str),
     attention: nullable(enumOf('question', 'failed', 'review')),

@@ -90,6 +90,12 @@ export function TicketHead({ t, mediaCount }: { t: TicketView; mediaCount: numbe
               Pull request #{t.prNumber}
             </a>
           )}
+          {t.alsoPrs.map((p) => (
+            <a className="button" key={p.url} href={p.url} target="_blank" rel="noreferrer" title="Opened in an additional repository. Workshop leaves merging it to you.">
+              <Icon name="pr" />
+              {p.repo}#{p.number}
+            </a>
+          ))}
           {primary && primary.onClick && (
             <button className="primary" onClick={primary.onClick} disabled={primary.disabled}>
               <Icon name="play" />

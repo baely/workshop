@@ -1,6 +1,7 @@
 import { Router, type Response } from 'express';
 import { suggestModels } from '../agents.ts';
-import { AGENT_SIZES, type FieldDef, type ProviderInfo, type TestResult, type UsageWindow } from '../api-types.ts';
+import { alsoDir, MAX_ADDITIONAL } from '../additional.ts';
+import { AGENT_SIZES, type AdditionalRepo, type FieldDef, type ProviderInfo, type TestResult, type UsageWindow } from '../api-types.ts';
 import { randomToken } from '../crypto.ts';
 import { all, one, run } from '../db.ts';
 import { publish } from '../events.ts';
@@ -345,7 +346,7 @@ async function checkMergeRules(repo: RepoRow): Promise<{ error: string } | { war
 connectionsRouter.put('/repos/:id', async (req, res) => {
   const repo = one<RepoRow>('SELECT * FROM repos WHERE id = ?', Number(req.params.id));
   check(repo, 'Repository not found.', 404);
-  const { enabled, image, priority, selection, mergeWithoutReview, raiseTickets, pushToDefault, reworkOn, anyAuthor } = req.body ?? {};
+  const { enabled, image, priority, selection, mergeWithoutReview, raiseTickets, pushToDefault, reworkOn, anyAuthor, additional } = req.body ?? {};
   // Check every field before writing any, so a rejected one doesn't leave the others half saved.
   if (selection !== undefined) check(selection === 'all' || selection === 'nominated', 'Choose "all" or "nominated".');
   if (image !== undefined) check(image === null || image === '' || (typeof image === 'string' && /^[\w.\-/:@]+$/.test(image)), 'The image must be a Docker image reference.');
@@ -355,6 +356,16 @@ connectionsRouter.put('/repos/:id', async (req, res) => {
   if (pushToDefault !== undefined) check(typeof pushToDefault === 'boolean', 'Say whether to push to the default branch.');
   if (anyAuthor !== undefined) check(typeof anyAuthor === 'boolean', 'Say whether to take tickets from any author.');
   if (reworkOn !== undefined) check(['severe', 'moderate', 'minor'].includes(reworkOn), 'Choose severe, moderate or minor for "Send back for rework on".');
+  if (additional !== undefined) {
+    check(Array.isArray(additional) && additional.length <= MAX_ADDITIONAL, `Choose at most ${MAX_ADDITIONAL} additional repositories.`);
+    const known = new Set(all<{ full_name: string }>('SELECT full_name FROM repos WHERE vcs_connection_id = ? AND id != ?', repo.vcs_connection_id, repo.id).map((r) => r.full_name));
+    for (const a of additional as AdditionalRepo[]) {
+      check(a && typeof a.repo === 'string' && known.has(a.repo), 'An additional repository must be another repository on the same GitHub connection.');
+      check(a.access === 'read' || a.access === 'write', 'Choose "read" or "write" for each additional repository.');
+    }
+    const dirs = (additional as AdditionalRepo[]).map((a) => alsoDir(a.repo).toLowerCase());
+    check(new Set(dirs).size === dirs.length, 'Two additional repositories have the same name. Agents get each in a folder named after it, so choose one.');
+  }
   let mergeWarning: string | null = null;
   if (mergeWithoutReview === true) {
     const verdict = await checkMergeRules(repo);
@@ -387,6 +398,7 @@ connectionsRouter.put('/repos/:id', async (req, res) => {
     if (pushToDefault) syncSoon();
   }
   if (reworkOn !== undefined) run('UPDATE repos SET rework_on = ? WHERE id = ?', reworkOn, repo.id);
+  if (additional !== undefined) run('UPDATE repos SET additional = ? WHERE id = ?', JSON.stringify((additional as AdditionalRepo[]).map((a) => ({ repo: a.repo, access: a.access }))), repo.id);
   if (anyAuthor !== undefined && Number(anyAuthor) !== repo.any_author) {
     // Read the repository's tickets again from the start: the ones left out so far come in, or go.
     run('UPDATE repos SET any_author = ?, synced_at = NULL WHERE id = ?', Number(anyAuthor), repo.id);

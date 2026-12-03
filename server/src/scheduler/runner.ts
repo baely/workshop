@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
-import type { AgentName, AgentSize, Billing } from '../api-types.ts';
+import { additionalOf, ALSO_DIR, ALSO_PREPARE, ALSO_PUBLISH, alsoDir, alsoPrsOf, type AlsoPushed } from '../additional.ts';
+import type { AgentName, AgentSize, AlsoPr, Billing } from '../api-types.ts';
 import { getAgent, promptFor, type AgentRow } from '../agents.ts';
 import { clearAlert, raiseAlert } from '../alerts.ts';
 import { allowanceOf, DEFAULT_LIMITS, recordLimit, recordProbe } from '../allowance.ts';
 import { config } from '../config.ts';
-import { all, run } from '../db.ts';
+import { all, one, run } from '../db.ts';
 import { publish } from '../events.ts';
 import { hitUsageLimit, readClaudeLine, type ClaudeRun } from '../providers/anthropic/index.ts';
 import { limitsFor, type DockerConfig } from '../providers/docker/index.ts';
@@ -237,11 +238,31 @@ async function runContainer(
   }
 }
 
+/**
+ * The repository's additional repositories that Workshop still knows, each with its row. One removed from the
+ * connection since it was chosen is left out.
+ */
+function alsoRepos(repo: RepoRow): { row: RepoRow; write: boolean }[] {
+  return additionalOf(repo).flatMap((a) => {
+    const row = one<RepoRow>('SELECT * FROM repos WHERE vcs_connection_id = ? AND full_name = ?', repo.vcs_connection_id, a.repo);
+    return row && row.id !== repo.id ? [{ row, write: a.access === 'write' }] : [];
+  });
+}
+
 async function prepareSpec(ctx: Ctx) {
   const access = await vcsFor(ctx.repo).gitAccess(repoRef(ctx.repo), false);
+  const also = alsoRepos(ctx.repo);
+  const lines: string[] = [];
+  for (const a of also) {
+    const at = await vcsFor(a.row).gitAccess(repoRef(a.row), false);
+    lines.push([alsoDir(a.row.full_name), at.url, at.cleanUrl, a.row.default_branch, a.write ? '1' : '0'].join('\t'));
+  }
   return {
+    // With additional repositories the step is the image's own prepare and then theirs.
+    ...(also.length ? { entrypoint: ['bash', '-c', ALSO_PREPARE] } : {}),
     cmd: ['prepare'],
     env: {
+      ...(also.length ? { ALSO: lines.join('\n') } : {}),
       REPO_URL: access.url,
       CLEAN_URL: access.cleanUrl,
       BRANCH: branchOf(ctx.ticket),
@@ -314,7 +335,7 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
     const openTickets = r.agent === 'classifier' ? open : undefined;
     const imageLabels: Record<string, string> = await ctx.env.imageLabels(ctx.image).catch(() => ({}));
     const environment = environmentText(capabilitiesOf(imageLabels), imageLabels[ENVIRONMENT_LABEL]);
-    files['.workshop/system.md'] = `${promptFor(agent)}\n\n${protocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent), noticed: mayRaise(ctx.repo, t, r.agent), blockers: blockers && BLOCKING_AGENTS.includes(r.agent), review: r.agent === 'code-review' ? ctx.repo.rework_on : undefined })}\n\n${environment}`;
+    files['.workshop/system.md'] = `${promptFor(agent)}\n\n${protocolText({ branch, base: ctx.repo.default_branch, also: alsoRepos(ctx.repo).map((a) => ({ path: `${ALSO_DIR}/${alsoDir(a.row.full_name)}`, repo: a.row.full_name, base: a.row.default_branch, write: a.write })), publishes: publishes(r.agent), noticed: mayRaise(ctx.repo, t, r.agent), blockers: blockers && BLOCKING_AGENTS.includes(r.agent), review: r.agent === 'code-review' ? ctx.repo.rework_on : undefined })}\n\n${environment}`;
     files['.workshop/prompt.md'] = taskPrompt({
       agent: r.agent,
       mode: r.mode,
@@ -345,9 +366,16 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
 
 async function publishSpec(ctx: Ctx) {
   const access = await vcsFor(ctx.repo).gitAccess(repoRef(ctx.repo), true);
+  const also = alsoRepos(ctx.repo).filter((a) => a.write);
+  const lines: string[] = [];
+  for (const a of also) {
+    const at = await vcsFor(a.row).gitAccess(repoRef(a.row), true);
+    lines.push([alsoDir(a.row.full_name), a.row.full_name, at.url, a.row.default_branch].join('\t'));
+  }
   return {
+    ...(also.length ? { entrypoint: ['bash', '-c', ALSO_PUBLISH] } : {}),
     cmd: ['publish'],
-    env: { PUSH_URL: access.url, BRANCH: branchOf(ctx.ticket), BASE_BRANCH: ctx.repo.default_branch, GIT_NAME: access.name, GIT_EMAIL: access.email },
+    env: { ...(also.length ? { ALSO_PUSH: lines.join('\n') } : {}), PUSH_URL: access.url, BRANCH: branchOf(ctx.ticket), BASE_BRANCH: ctx.repo.default_branch, GIT_NAME: access.name, GIT_EMAIL: access.email },
   };
 }
 
@@ -633,6 +661,46 @@ interface Pushed {
   rescued?: string;
 }
 
+const alsoLine = (opened: AlsoPr[]) =>
+  opened.length ? `Workshop also opened ${joinRefs(opened.map((o) => `[${o.repo}#${o.number}](${o.url})`))} for this ticket. Merge ${opened.length === 1 ? 'it' : 'them'} yourself: Workshop doesn't merge pull requests in additional repositories or act on their reviews.` : '';
+
+/**
+ * After a push to additional repositories: opens a pull request in each that has commits and none yet, and records
+ * it on the ticket. Returns the ones opened now. Safe to repeat: an open pull request for the branch is taken over.
+ * A repository that couldn't be pushed, or where the pull request can't be opened, is a warning on the run, since
+ * the ticket's own work is unaffected; only a temporary GitHub failure is thrown, for the publish to try again.
+ */
+async function openAlsoPrs(ctx: Ctx, t: TicketRow, pushed: AlsoPushed[], summary: string): Promise<AlsoPr[]> {
+  const r = ctx.run;
+  const branch = branchOf(t);
+  const opened: AlsoPr[] = [];
+  for (const p of pushed) {
+    if (p.failed) warn(r.id, `Workshop couldn't push ${branch} to ${p.also}. See the run log.`);
+    if (p.rescued) warn(r.id, `${branch} changed in ${p.also} while the agent was working, and its commits conflict with the new ones. Workshop saved the agent's work there on ${p.rescued}.`);
+    if (!p.ahead) continue;
+    const known = alsoPrsOf(getTicket(t.id)!);
+    if (known.some((k) => k.repo === p.also)) continue; // GitHub adds the new commits to it
+    const row = alsoRepos(ctx.repo).find((a) => a.row.full_name === p.also)?.row;
+    if (!row) continue;
+    const own = t.pr_number && t.pr_url ? ` (pull request: ${t.pr_url})` : '';
+    const body = `${summary ? `${summary}\n\n` : ''}Part of ${ctx.repo.full_name}#${t.number}${own}.\n\n---\n_Opened by Workshop for a ticket in ${ctx.repo.full_name}. Workshop pushes further commits for that ticket here. It doesn't merge this pull request or act on its reviews: that is left to you._`;
+    try {
+      const pr = await vcsFor(row).openPullRequest(repoRef(row), { branch, title: t.title, body });
+      const made: AlsoPr = { repo: p.also, number: pr.number, url: pr.url };
+      run('UPDATE tickets SET also_prs = ? WHERE id = ?', JSON.stringify([...known, made]), t.id);
+      opened.push(made);
+    } catch (err) {
+      if (isTransient(err) || isRateLimited(err)) throw err;
+      warn(r.id, `Workshop pushed ${branch} to ${p.also} but couldn't open a pull request there: ${(err as Error).message}`);
+    }
+  }
+  // The ticket's own pull request is already open: say so there, since its description was written before this one existed.
+  if (opened.length && t.pr_number) {
+    await vcsFor(ctx.repo).commentOnPullRequest(repoRef(ctx.repo), t.pr_number, `**Also changes:** ${opened.map((o) => `[${o.repo}#${o.number}](${o.url})`).join(', ')} (merged separately)`).catch((err) => warn(r.id, `Workshop couldn't note the other pull request here: ${(err as Error).message}`));
+  }
+  return opened;
+}
+
 /**
  * Opens the pull request, or comments on the one under review, with the Implementation summary in
  * `handoff` and the code review's notes (first when `flagged`: severe problems remain).
@@ -659,7 +727,9 @@ async function openOrUpdatePr(ctx: Ctx, t: TicketRow, handoff: Handoff, reviewNo
   } else {
     const size = parseLabels(labelsOf(t)).size;
     const design = size === 'm' || size === 'l' || size === 'xl' ? `\n\n**Design:** [\`${docPathOf(t)}\`](${vcs.fileUrl(repo, branch, docPathOf(t))})` : '';
-    const work = `${result.summary}${tests}${screenshots}${design}`;
+    const others = alsoPrsOf(getTicket(t.id)!);
+    const also = others.length ? `\n\n**Also changes:** ${others.map((o) => `[${o.repo}#${o.number}](${o.url})`).join(', ')} (merged separately)` : '';
+    const work = `${result.summary}${tests}${screenshots}${design}${also}`;
     const described = flagged && reviewNotes ? `${reviewNotes}\n\n${work}` : `${work}${notes}`;
     const body = `${described}\n\nCloses #${t.number}\n\n---\n_Opened by Workshop. Approve to merge it, or request changes and Workshop will work on them._`;
     const pr = await vcs.openPullRequest(repo, { branch, title: t.title, body });
@@ -679,6 +749,8 @@ interface PublishState {
   /** The ticket's labels the plan was made from. */
   labels: string[];
   pushed?: Pushed;
+  /** What the push reported for each additional repository. */
+  also?: AlsoPushed[];
   done: string[];
   /** The prerequisite tickets the blockers step linked, for the comment of a retry. */
   prerequisites?: Prerequisite[];
@@ -872,13 +944,17 @@ async function publishRun(ctx: Ctx) {
   };
 
   let pushed: Pushed = state.pushed ?? {};
+  const also: AlsoPushed[] = state.also ?? [];
+  let alsoOpened: AlsoPr[] = [];
   if (plan.publish) {
     // A retry after a GitHub failure doesn't push again: the exit code is then the one stored with the report.
     let exitCode = pushed.rescued ? 3 : 0;
     if (!state.pushed) {
       const container = await runContainer(ctx, 'publish', () => publishSpec(ctx), (text) => {
         try {
-          pushed = JSON.parse(text);
+          const line = JSON.parse(text);
+          if (typeof line?.also === 'string') also.push(line);
+          else pushed = line;
         } catch {
           // git's own output
         }
@@ -886,6 +962,7 @@ async function publishRun(ctx: Ctx) {
       exitCode = container.exitCode;
       if (exitCode === 0 || pushed.rescued) {
         state.pushed = pushed;
+        state.also = also;
         setRun(r.id, { publish_state: JSON.stringify(state) });
         // How the ticket's branch differs from the default branch after this push, for the Runs page. Against the
         // default branch rather than the push's own range, so merging the default branch in doesn't count as the
@@ -895,6 +972,8 @@ async function publishRun(ctx: Ctx) {
         }
       }
     }
+    // Before anything that can end this publish early: the commits are already in the other repositories.
+    if (also.length) alsoOpened = await openAlsoPrs(ctx, t, also, 'summary' in result && typeof result.summary === 'string' ? result.summary : '');
     if (exitCode !== 0 && pushed.rescued) {
       const reconciling = parseLabels(labels).stage === 'reconcile';
       const stored = rescueOf(t);
@@ -1021,7 +1100,7 @@ async function publishRun(ctx: Ctx) {
   if (plan.clearRescue) run('UPDATE tickets SET rescue = NULL WHERE id = ?', t.id);
   const raised = await raiseNoticed(ctx, t, result);
   await step('labels', () => editLabels(t, plan.add, [...plan.remove, label.running]));
-  const comment = [plan.comment, partsLine, blockersLine(made), raisedLine(raised)].filter(Boolean).join('\n\n');
+  const comment = [plan.comment, partsLine, blockersLine(made), raisedLine(raised), alsoLine(alsoOpened)].filter(Boolean).join('\n\n');
   if (comment) await step('comment', () => sourceFor(ctx.repo).comment(repo, t.number, comment));
   // The handoff goes last too, so a retry after a partial failure still has the Implementation summary.
   run(`UPDATE tickets SET failures = 0${plan.rework === null ? ', rework = NULL' : ''}${plan.openPr || plan.noPr ? ', handoff = NULL' : ''} WHERE id = ?`, t.id);
