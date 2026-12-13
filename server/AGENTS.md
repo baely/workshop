@@ -125,7 +125,7 @@ podman run --rm -v wtest:/work -e PUSH_URL=/work/remote.git -e BRANCH=workshop/1
 
 ## Database
 
-Add a schema change as a **new entry** at the end of `MIGRATIONS` in `db.ts`. Never edit an entry that has shipped. `runs` was rebuilt in the tasks migration (#102) to make `ticket_id` nullable and add `task_id`, so a later rebuild must start from that definition (`test/db.test.ts` checks every column survives). Booleans are integers; JSON lives in text columns; times are epoch milliseconds, except `updated_at` and `synced_at`, which mirror GitHub's ISO strings.
+Add a schema change as a **new entry** at the end of `MIGRATIONS` in `db.ts`. Never edit an entry that has shipped. When you merge `main` and it has new entries, yours go after them: databases store only how many entries have run, so inserting one before a shipped entry stops existing installs from starting. `runs` was rebuilt in the tasks migration (#102) to make `ticket_id` nullable and add `task_id`, so a later rebuild must start from that definition (`test/db.test.ts` checks every column survives). Booleans are integers; JSON lives in text columns; times are epoch milliseconds, except `updated_at` and `synced_at`, which mirror GitHub's ISO strings.
 
 ## Testing
 

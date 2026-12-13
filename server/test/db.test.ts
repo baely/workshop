@@ -1,6 +1,9 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
-import { MIGRATIONS } from '../src/db.ts';
+import { initDb, MIGRATIONS } from '../src/db.ts';
 
 // The tasks migration (#102), which lets a run belong to a task instead of a ticket, rebuilds the table, so it must keep every column.
 const TASKS = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE runs_new'));
@@ -109,5 +112,26 @@ describe('the task skills migration', () => {
     db.exec("INSERT INTO tasks (id, repo_id, title, body, branch, created_at, updated_at) VALUES (1, 5, 't', 'b', 'workshop/task-1-t', 1, 1)");
     db.exec(MIGRATIONS.at(-1)!);
     expect(db.prepare('SELECT skills FROM tasks WHERE id = 1').get()).toEqual({ skills: '[]' });
+  });
+});
+
+describe('upgrading an install from before ticket batch loading (#218)', () => {
+  it('adds the load columns to a database that already has the carry column', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workshop-db-'));
+    try {
+      // The image built from #217 ran these 53 migrations, ending with carry.
+      const file = path.join(dir, 'workshop.db');
+      const old = new DatabaseSync(file);
+      for (const m of MIGRATIONS.slice(0, 54).filter((m) => !m.includes('ADD COLUMN load_status'))) old.exec(m);
+      old.exec('PRAGMA user_version = 53');
+      old.close();
+      const db = initDb(file);
+      const columns = (table: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name);
+      expect(columns('tickets')).toContain('carry');
+      expect(columns('run_batches')).toEqual(expect.arrayContaining(['load_status', 'load_error', 'load_wait_until']));
+      db.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true });
+    }
   });
 });
