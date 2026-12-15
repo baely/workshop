@@ -51,7 +51,7 @@ import { imageFor, label, moveTo, parseLabels, REPO_IMAGE_DIR, repoImageTag } fr
 import { MAX_TICKET, replaceImageLinks, screenshotsLine } from '../workflow/media.ts';
 import type { Budget } from '../workflow/prompts.ts';
 import { AGENT_INFO, capabilitiesOf, ENVIRONMENT_LABEL, environmentText, INDEX_BODY, INDEX_PATH, protocolText, publishes, taskPrompt, taskProtocolText, taskRunPrompt } from '../workflow/prompts.ts';
-import { BLOCKING_AGENTS, isLarge, MAX_HARNESS_PROBLEMS, MAX_NOTICED, MAX_SPLIT_DEPTH, parseResult, schemaFor, taskSchemaFor, type AgentResult, type FollowUps, type Handoff, type Noticed, type Part, type Rescue, type SplitRule, type WorkResult } from '../workflow/schemas.ts';
+import { BLOCKING_AGENTS, isLarge, MAX_HARNESS_PROBLEMS, MAX_NOTICED, MAX_SPLIT_DEPTH, parseResult, schemaFor, taskSchemaFor, type AgentResult, type ClassifierResult, type FollowUps, type Handoff, type Noticed, type Part, type Rescue, type SplitRule, type WorkResult } from '../workflow/schemas.ts';
 import { BATCH_DIR, MAX_BATCH_BYTES, readBatch } from '../workflow/batch.ts';
 import { bestMatch } from '../workflow/similar.ts';
 import { planTransition, type Plan } from '../workflow/transitions.ts';
@@ -1119,6 +1119,12 @@ async function publishRun(ctx: Ctx) {
     await step('branch', async () => {
       await vcs.createBranch(repo, branch, { number: t.number, nodeId: t.node_id ?? undefined });
       run('UPDATE tickets SET branch = ? WHERE id = ?', branch, t.id);
+    });
+  }
+  if (r.agent === 'classifier' && (result as ClassifierResult).decision === 'accept') {
+    // A ticket keeps the shape it was classified with; re-sizing changes on a ticket in flight only fills a missing one.
+    await step('shape', async () => {
+      run(r.mode === 'delta' ? 'UPDATE tickets SET pipeline_shape = COALESCE(pipeline_shape, ?) WHERE id = ?' : 'UPDATE tickets SET pipeline_shape = ? WHERE id = ?', ctx.repo.pipeline_shape, t.id);
     });
   }
   if (plan.ui !== undefined) run('UPDATE tickets SET ui = ? WHERE id = ?', Number(plan.ui), t.id);
