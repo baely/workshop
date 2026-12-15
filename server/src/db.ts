@@ -506,6 +506,7 @@ export const MIGRATIONS = [
   ALTER TABLE agent_classes ADD COLUMN drift_alerted TEXT; -- "<model> <version>" last raised as an agent-drift alert
   ALTER TABLE runs ADD COLUMN cc_version TEXT;             -- Claude Code version from the session's init event; null for Codex and older runs
   `,
+  `ALTER TABLE runs ADD COLUMN continuations INTEGER NOT NULL DEFAULT 0; -- sessions continued after reaching the turn or time limit`,
 ];
 
 export let db: DatabaseSync;
