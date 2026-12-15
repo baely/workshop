@@ -511,6 +511,11 @@ export const MIGRATIONS = [
   -- When the Design adversary reviews a design (#230): large (L and XL tickets), label (tickets labelled workshop/adversary) or off.
   ALTER TABLE repos ADD COLUMN design_adversary TEXT NOT NULL DEFAULT 'large';
   `,
+  `
+  -- The Build agent (#231) starts with Implementation's model, effort, billing and limits. Existing rows are untouched.
+  INSERT OR IGNORE INTO agent_classes (name, model, effort, billing, max_turns, timeout_min)
+    SELECT 'build', model, effort, billing, max_turns, timeout_min FROM agent_classes WHERE name = 'implement';
+  `,
 ];
 
 export let db: DatabaseSync;
