@@ -55,17 +55,15 @@ export const BACKLOG_HISTORY = 90 * 86400_000,
 
 const PIPELINE: AgentName[] = ['classifier', 'design', 'design-review', 'implement', 'code-review', 'merge'];
 const BUILD_PIPELINE: AgentName[] = ['classifier', 'build', 'code-review', 'merge'];
-// A dynamic ticket's steps aren't known until it is planned, so it is costed as the common case: one Build step and the review.
-const DYNAMIC_PIPELINE: AgentName[] = ['classifier', 'planner', 'build', 'code-review', 'merge'];
+// A dynamic ticket's agents aren't known ahead: it is costed at what finished tickets spent on the Orchestrator and its agents.
+const DYNAMIC_PIPELINE: AgentName[] = ['orchestrator', 'worker', 'merge'];
 
 /** Agents a ticket at `stage` may still need, in pipeline order. Empty for pr-review (waiting on you). */
 export function remainingAgents(stage: Stage | null, shape: PipelineShape = 'staged'): AgentName[] {
   const pipeline = shape === 'build' ? BUILD_PIPELINE : shape === 'dynamic' ? DYNAMIC_PIPELINE : PIPELINE;
   switch (stage) {
-    case 'plan':
-      return DYNAMIC_PIPELINE.slice(1);
     case 'workflow':
-      return DYNAMIC_PIPELINE.slice(2);
+      return DYNAMIC_PIPELINE;
     case null:
     case 'reclassify':
       return pipeline;

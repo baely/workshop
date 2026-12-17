@@ -25,7 +25,7 @@ interface RunRow {
 }
 
 /** Agents whose run after a code review means the review sent the ticket back. */
-const NOT_WORK = new Set(['classifier', 'planner', 'code-review', 'merge']);
+const NOT_WORK = new Set(['classifier', 'orchestrator', 'code-review', 'merge']);
 
 const median = (xs: number[]) => {
   const s = [...xs].sort((a, b) => a - b);
@@ -56,10 +56,10 @@ export function pipelineShapeStats(range: UsageRange, now = Date.now()): Pipelin
      FROM tickets t
      JOIN repos r ON r.id = t.repo_id
      LEFT JOIN (SELECT repo, ticket, SUM(cost_usd) AS cost, MIN(ts) AS first_spend,
-                       SUM(agent IS NOT NULL AND agent NOT IN ('classifier', 'planner')) AS work
+                       SUM(agent IS NOT NULL AND agent NOT IN ('classifier', 'orchestrator')) AS work
                 FROM spend GROUP BY repo, ticket) s ON s.repo = r.full_name AND s.ticket = t.number
      WHERE t.kind = 'issue' AND (t.pipeline_shape IS NOT NULL OR COALESCE(s.work, 0) > 0
-       OR EXISTS (SELECT 1 FROM runs x WHERE x.ticket_id = t.id AND x.agent NOT IN ('classifier', 'planner', 'code-review', 'merge')))`,
+       OR EXISTS (SELECT 1 FROM runs x WHERE x.ticket_id = t.id AND x.agent NOT IN ('classifier', 'orchestrator', 'code-review', 'merge')))`,
   );
   const runsByTicket = new Map<number, RunRow[]>();
   for (const r of all<RunRow>(

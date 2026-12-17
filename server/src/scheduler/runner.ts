@@ -43,6 +43,7 @@ import {
   sourceFor,
   splitDepth,
   vcsFor,
+  pendingBrowser,
   workflowOf,
   type Carry,
   type Raised,
@@ -52,7 +53,7 @@ import {
 import { imageFor, label, moveTo, parseLabels, REPO_IMAGE_DIR, repoImageTag } from '../workflow/labels.ts';
 import { MAX_TICKET, replaceImageLinks, screenshotsLine } from '../workflow/media.ts';
 import type { Budget } from '../workflow/prompts.ts';
-import { currentStep } from '../workflow/plan.ts';
+import { pendingAgent } from '../workflow/plan.ts';
 import { AGENT_INFO, capabilitiesOf, continueText, ENVIRONMENT_LABEL, environmentText, INDEX_BODY, INDEX_PATH, protocolText, publishes, taskPrompt, taskProtocolText, taskRunPrompt } from '../workflow/prompts.ts';
 import { BLOCKING_AGENTS, isLarge, MAX_HARNESS_PROBLEMS, MAX_NOTICED, MAX_SPLIT_DEPTH, parseResult, schemaFor, taskSchemaFor, type AgentResult, type ClassifierResult, type FollowUps, type Handoff, type Noticed, type Part, type Rescue, type SplitRule, type WorkResult } from '../workflow/schemas.ts';
 import { BATCH_DIR, MAX_BATCH_BYTES, readBatch } from '../workflow/batch.ts';
@@ -144,7 +145,8 @@ function context(r: RunRow): Ctx {
   const conn = getConnection(r.environment_id);
   if (!conn) throw new Error('The agent host for this run was removed.');
   const images = { repo: repo.image || null, base: config.agentImage, browser: config.agentBrowserImage };
-  const ui = ticket ? Boolean(ticket.ui) : Boolean(r.browser);
+  // A workflow agent gets a browser when the Orchestrator asked for one.
+  const ui = ticket ? (r.agent === 'worker' ? pendingBrowser(ticket) : Boolean(ticket.ui)) : Boolean(r.browser);
   const subject: Record<string, string> = ticket ? { 'workshop.ticket': `${repo.full_name}#${ticket.number}` } : { 'workshop.task': `${repo.full_name} task ${task!.id}` };
   return {
     run: r,
@@ -378,7 +380,10 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
     const openTickets = r.agent === 'classifier' ? open : undefined;
     const imageLabels: Record<string, string> = await ctx.env.imageLabels(ctx.image).catch(() => ({}));
     const environment = environmentText(capabilitiesOf(imageLabels), imageLabels[ENVIRONMENT_LABEL]);
-    files['.workshop/system.md'] = `${promptFor(agent)}\n\n${protocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent), noticed: mayRaise(ctx.repo, t, r.agent), blockers: blockers && BLOCKING_AGENTS.includes(r.agent), review: r.agent === 'code-review' ? ctx.repo.rework_on : undefined, budget })}\n\n${environment}`;
+    // A workflow agent is who the Orchestrator says it is; the Workflow agent's standing instructions follow.
+    const made = r.agent === 'worker' ? pendingAgent(workflowOf(t)) : null;
+    const instructions = made ? `${made.role}\n\n${promptFor(agent)}` : promptFor(agent);
+    files['.workshop/system.md'] = `${instructions}\n\n${protocolText({ branch, base: ctx.repo.default_branch, publishes: made ? made.writes : publishes(r.agent), noticed: mayRaise(ctx.repo, t, r.agent), blockers: blockers && BLOCKING_AGENTS.includes(r.agent), review: r.agent === 'code-review' ? ctx.repo.rework_on : undefined, budget })}\n\n${environment}`;
     files['.workshop/prompt.md'] = taskPrompt({
       agent: r.agent,
       mode: r.mode,
@@ -400,7 +405,7 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
       // A review in the middle of a workflow keeps the round's count but leaves nothing to fix.
       rework: reworkOf(t)?.findings.length ? reworkOf(t)! : undefined,
       reworkOn: ctx.repo.rework_on,
-      workflow: stepWorkflow(t, r.agent) ?? undefined,
+      workflow: (r.agent === 'orchestrator' || r.agent === 'worker' ? workflowOf(t) : null) ?? undefined,
       split: r.agent === 'classifier' ? splitRule(t, r.mode) : undefined,
     });
     Object.assign(files, mediaFiles(t.id));
@@ -408,12 +413,6 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
   // An agent that isn't Claude Code (Codex) runs through its provider's own command, on the same files.
   const own = modelsOf(model).step?.('run');
   return own ? { ...own, env: { ...env, ...own.env }, files } : { cmd: ['run'], env, files };
-}
-
-/** The ticket's workflow when `agent` is its current step: the ticket is in the workflow stage and the step is that agent's. */
-function stepWorkflow(t: TicketRow, agent: AgentName) {
-  const w = workflowOf(t);
-  return parseLabels(labelsOf(t)).stage === 'workflow' && currentStep(w)?.agent === agent ? w : null;
 }
 
 async function publishSpec(ctx: Ctx) {
@@ -779,8 +778,7 @@ async function openOrUpdatePr(ctx: Ctx, t: TicketRow, handoff: Handoff, reviewNo
     await vcs.commentOnPullRequest(repo, number, flagged ? `${head}${notes}\n\n${work}` : `${head}\n\n${work}${notes}`);
   } else {
     const size = parseLabels(labelsOf(t)).size;
-    const designed = shapeOf(t) === 'dynamic' ? Boolean(workflowOf(t)?.steps.some((s) => s.agent === 'design')) : shapeOf(t) === 'staged' && (size === 'm' || size === 'l' || size === 'xl');
-    const design = designed ? `\n\n**Design:** [\`${docPathOf(t)}\`](${vcs.fileUrl(repo, branch, docPathOf(t))})` : '';
+    const design = shapeOf(t) === 'staged' && (size === 'm' || size === 'l' || size === 'xl') ? `\n\n**Design:** [\`${docPathOf(t)}\`](${vcs.fileUrl(repo, branch, docPathOf(t))})` : '';
     const work = `${result.summary}${tests}${screenshots}${design}`;
     const described = flagged && reviewNotes ? `${reviewNotes}\n\n${work}` : `${work}${notes}`;
     const body = `${described}\n\nCloses #${t.number}\n\n---\n_Opened by Workshop. Approve to merge it, or request changes and Workshop will work on them._`;
@@ -810,7 +808,7 @@ interface PublishState {
  * Whether this run may report work outside its ticket. Not the Classifier, which only sizes; and not on a ticket
  * that was itself opened this way, so noticed work can't keep spawning more.
  */
-const mayRaise = (repo: RepoRow, t: TicketRow, agent: AgentName) => Boolean(repo.raise_tickets) && agent !== 'classifier' && !labelsOf(t).includes(label.raised);
+const mayRaise = (repo: RepoRow, t: TicketRow, agent: AgentName) => Boolean(repo.raise_tickets) && agent !== 'classifier' && agent !== 'orchestrator' && !labelsOf(t).includes(label.raised);
 
 /**
  * Whether this run may open prerequisite tickets its ticket waits for: the Classifier and `BLOCKING_AGENTS`, under the
@@ -984,12 +982,13 @@ async function publishRun(ctx: Ctx) {
         mergeWithoutReview: Boolean(ctx.repo.merge_without_review),
         pushToDefault: Boolean(ctx.repo.push_to_default),
         hasPr: t.pr_number !== null,
-        shape: r.agent === 'classifier' && r.mode === 'normal' ? ctx.repo.pipeline_shape : shapeOf(t),
+        shape: r.agent === 'orchestrator' ? 'dynamic' : r.agent === 'classifier' && r.mode === 'normal' ? ctx.repo.pipeline_shape : shapeOf(t),
         reworkOn: ctx.repo.rework_on,
         designAdversary: ctx.repo.design_adversary,
         raiseTickets: Boolean(ctx.repo.raise_tickets),
         workflow: workflowOf(t),
         runId: r.id,
+        hasBranch: t.branch !== null,
       },
       result,
     );
@@ -1160,7 +1159,11 @@ async function publishRun(ctx: Ctx) {
   if (plan.deleteMedia) deleteMedia(t.id);
   if (plan.openPr) {
     // Without a handoff (the ticket was moved to code review by hand), the reviewer's summary describes the work.
-    await step('pr', () => openOrUpdatePr(ctx, t, handoffOf(t) ?? { runId: r.id, result: result as WorkResult }, plan.reviewNotes, plan.flagged));
+    // The Orchestrator describes the pull request itself; 'changed' tells an update with new commits from one without.
+    const described: Handoff | null = plan.pr
+      ? { runId: r.id, result: { outcome: 'done', summary: plan.pr.summary, tests: plan.pr.tests }, before: 'before', after: plan.pr.changed ? 'after' : 'before' }
+      : null;
+    await step('pr', () => openOrUpdatePr(ctx, t, described ?? handoffOf(t) ?? { runId: r.id, result: result as WorkResult }, plan.reviewNotes, plan.flagged));
     await step('review', () => vcs.requestReview(repo, getTicket(t.id)!.pr_number!, t.author));
   }
   // A rework is stored before the label edit, and cleared only once everything else is done. A retry after a
@@ -1275,6 +1278,8 @@ export async function drive(runId: string) {
     const ctx = context(r);
     if (r.status === 'starting') {
       if (ctx.ticket) await markRunning(ctx.ticket, true);
+      // A workflow agent's run carries the name the Orchestrator gave it, for the run views.
+      if (ctx.ticket && r.agent === 'worker' && !r.role) setRun(runId, { role: pendingAgent(workflowOf(ctx.ticket))?.name ?? null });
       if (!r.image) {
         ctx.image = await chooseImage(ctx);
         setRun(runId, { image: ctx.image });

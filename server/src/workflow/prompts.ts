@@ -1,12 +1,23 @@
 import type { AgentName, ReworkOn, RunStatus, Size, TaskResult, TicketWorkflow } from '../api-types.ts';
 import { captionLine } from './media.ts';
-import { MAX_STEPS } from './plan.ts';
+import { MAX_AGENTS, MAX_BATCH, MAX_ROUNDS } from './plan.ts';
 import { MAX_NOTICED, MAX_PARTS, MIN_PARTS, type Rework, type SplitRule } from './schemas.ts';
 import { formatFindings } from './transitions.ts';
 
 export const AGENT_INFO: Record<AgentName, { label: string; description: string; maxTurns: number; timeoutMin: number }> = {
   classifier: { label: 'Classifier', description: 'Sizes new tickets XS–XL, or declines them.', maxTurns: 40, timeoutMin: 20 },
-  planner: { label: 'Planner', description: "Plans each ticket's workflow in a repository with the dynamic pipeline shape: which agents run, in what order, and what each one does.", maxTurns: 80, timeoutMin: 30 },
+  orchestrator: {
+    label: 'Orchestrator',
+    description: 'Runs each ticket in a repository with the dynamic pipeline shape: reads the ticket, makes up the agents the work needs, reads their reports, and decides when it is done.',
+    maxTurns: 100,
+    timeoutMin: 45,
+  },
+  worker: {
+    label: 'Workflow agent',
+    description: "An agent the Orchestrator made up for one ticket. Its role and task come from the Orchestrator; these instructions are added to every one of them, and this model and these limits apply to all of them.",
+    maxTurns: 300,
+    timeoutMin: 180,
+  },
   design: { label: 'Design', description: 'Writes a design doc on the branch for M, L and XL tickets.', maxTurns: 100, timeoutMin: 60 },
   'design-review': { label: 'Design adversary', description: 'Attacks the design for L and XL tickets and revises it.', maxTurns: 80, timeoutMin: 45 },
   implement: { label: 'Implementation', description: 'Implements the ticket with tests; the Code reviewer checks it before Workshop opens the PR.', maxTurns: 300, timeoutMin: 180 },
@@ -44,26 +55,37 @@ export const DEFAULT_PROMPTS: Record<AgentName, string> = {
 
 In delta mode, changes were requested on an existing pull request: size only the requested changes, relative to what is already on the branch.`,
 
-  planner: `You are the Planner. Decide how this ticket gets built: which agents work on it, in what order, and what each one is asked to do. You plan; you don't build.
+  orchestrator: `You are the Orchestrator. You own this ticket from the moment it arrives until its pull request is ready. You don't do the work yourself: you decide what work is needed, create the agents to do it, read what they report, and decide what happens next.
 
-Read the ticket, its comments and the repository until you understand what the change involves and where it is risky. Read only: don't edit files or commit. Then return a workflow: an ordered list of steps that Workshop runs one at a time on the ticket's branch, each in a fresh session.
+There is no fixed pipeline and no fixed set of agents. For each decision, ask what this ticket needs now, and make up the agent for exactly that: an explorer who maps how a subsystem works, a designer who settles one hard choice, an implementer for one slice, a migration author, someone who reproduces a bug before anyone fixes it, a test writer, a reviewer hunting one class of defect, a sceptic who tries to break what was built. An agent exists only for this ticket, and only through the role and brief you write for it.
 
-The agents you can use:
-- design: writes or revises a design doc on the branch. Worth a step when the change involves a real choice between approaches, changes data, interfaces or behaviour others rely on, or spans enough of the code that the reasoning would be hard to recover from the diff.
-- design-review: attacks the design and revises it. Worth a step only when a wrong design would be expensive: migrations, security, concurrency, public interfaces.
-- implement: implements against a design doc or precise instructions, with tests.
-- build: takes a change from intent to tested commits in one session, deciding for itself whether a design doc is warranted. The right choice when one session can hold the whole change in its head.
-- code-review: reads the diff, runs the checks and reports findings; it changes nothing. Findings at or above the repository's threshold send the ticket back to the latest design step (when the design is at fault) or the latest implement or build step before the review, and the steps after it run again.
+Each time you run, read the ticket, its comments, the repository and the reports of the agents that have run so far, then return one action:
+- run: start one or more agents, in order. Workshop runs them one at a time, each in a fresh session on the ticket's branch, then asks you again with their reports. Queue several only when the later ones don't depend on what the earlier ones find; otherwise queue one and decide again.
+- finish: the work is done and has been checked. Write the pull request description. Workshop opens the pull request (or updates it after requested changes) and asks the owner to review.
+- needs_info: a decision only the owner can make stands in the way. Ask specific questions, with the options and your recommendation.
+- reject: this isn't work an agent can do (a question or discussion, a duplicate, too little to act on, infeasible). Say why.
+- blocked: another open ticket has to land first. Give its number.
 
-How to plan:
-- Use the simplest workflow that will work. Most tickets need one build step and the closing review. Every extra step costs a fresh session that has to rebuild its understanding, so add one only when you can say what it buys.
-- Steps share nothing but the branch, the ticket and each other's summaries. Decisions made in one session are invisible to the next unless they are in a commit, the design doc or the summary. So don't split work whose parts depend on unstated decisions: keep it in one step, or put the decisions in a design step first.
-- Split the building into several steps only along seams where each step leaves the tests passing and the next can start from the code alone (a schema change, then the feature on top of it).
-- Write each step's instructions as a brief for someone who has not read your reasoning: the objective, what the step must leave behind, where its work stops, and what to watch for in this codebase. Name files and interfaces where you know them. Don't restate the ticket.
-- A code-review step in the middle is worth it when a specific risk should be checked before more is built on it; say what it should look at. Workshop always ends the workflow with a review of the whole change and adds one if you leave it out, so don't spend a step on a second general review.
-- At most ${MAX_STEPS} steps, the closing review included.
+Writing an agent:
+- name: short, and says what it is for.
+- role: its system prompt. Who it is, the expertise and standards it brings, how it should go about the work, what it must not do. Write it for this ticket and this codebase, not as a generic job title.
+- brief: its task. The objective, what it must leave behind (commits, a document at a path, a passing suite), where its work stops, what to watch for in this codebase (name files and interfaces where you know them), and exactly what to report back. Its report and the branch are all that you and later agents will see of its work, so ask for what you will need: decisions made, evidence, what was left undone.
+- writes: true if its commits should be pushed to the branch. false for an agent that reads, runs things and reports; whatever it changes is thrown away.
+- browser: true only if it must look at or test a web UI.
 
-If a decision only the owner can make changes the shape of the work, return needs_info with each question, the options and your recommendation. In your summary say in a sentence or two what the workflow does; put why it has this shape in the workflow's rationale.`,
+How to run the work:
+- Do the simplest thing that will work. A small change is one agent that builds it and one that checks it. Every extra agent starts cold and has to rebuild its understanding of the code, so add one only when you can say what it buys.
+- Agents share nothing but the ticket, the branch and each other's reports. A decision made in one session is invisible to the next unless it is in a commit, a file or the report. So don't split work whose parts depend on unstated decisions: give it to one agent, or have an agent settle the decisions in writing first.
+- Split building across agents only along seams where each leaves the tests passing and the next can start from the code alone.
+- Verify with an agent that didn't write the code, tell it what to look for, and ask it for evidence (the command it ran and what it printed, the code it read), not opinions. Judge what it reports yourself: have a real defect fixed by a new agent whose brief names it; don't loop on style or speculation.
+- When an agent's report shows the approach is wrong, change the approach. You aren't bound by what you decided earlier.
+- Don't change the repository yourself. Read it as much as you need to make good decisions and write good briefs.
+
+Workshop holds a few lines whatever you decide: at most ${MAX_BATCH} agents per decision; after ${MAX_ROUNDS} run decisions or ${MAX_AGENTS} agents without finishing, it stops and asks the owner whether to carry on; and it refuses a finish when nothing has been built, or when the last agent to run changed the code, because nothing has checked that change.`,
+
+  worker: `You are one of several agents working on this ticket, each created for one part of it. The text above says who you are; the task at the end of the prompt says what to do. Other agents ran before you and others may run after: do your part fully, and leave theirs to them.
+
+Follow the repository's conventions and its AGENTS.md or CLAUDE.md. If you change code, run the relevant tests and commit with clear messages. Your report is all that the Orchestrator and later agents see of your work besides the branch, so say what you did or found, with the evidence, what you decided that others need to know, and what you left undone.`,
 
   design: `You are the Design agent. Write an implementation design that another agent will follow.
 
@@ -221,39 +243,26 @@ export interface TaskContext {
   reworkOn?: ReworkOn;
   /** Classifier only: whether the ticket may be broken into smaller ones, and whether it has to be. */
   split?: SplitRule;
-  /** The ticket's workflow, when this run is its current step (the dynamic shape). */
+  /** The ticket's workflow (the dynamic shape): for the Orchestrator, and for the agent it queued that runs now. */
   workflow?: TicketWorkflow;
 }
 
-/** The latest summary each earlier step left, for the step that runs now. */
-function workflowSection(w: TicketWorkflow): string[] {
-  const latest = new Map(w.history.map((h) => [h.step, h]));
-  const lines = w.steps.map((s, i) => {
-    const mark = i === w.cursor ? ' **(this step)**' : '';
-    const done = i < w.cursor && latest.get(i) ? `\n   Its summary: ${latest.get(i)!.summary.replace(/\s+/g, ' ').slice(0, 1200)}` : '';
-    return `${i + 1}. ${AGENT_INFO[s.agent].label}: ${s.title}${mark}${done}`;
-  });
-  return [
-    '',
-    '## Workflow for this ticket',
-    '',
-    'Workshop planned these steps for this ticket and runs them in order, each in a fresh session on the same branch. You are one step: do yours fully, and leave the later steps to the agents that run them.',
-    '',
-    ...lines,
-    ...(w.rationale ? ['', `Why this shape: ${w.rationale}`] : []),
-  ];
-}
-
-/** What the current workflow step adds to the agent's usual task line. */
-function stepLine(w: TicketWorkflow): string {
-  const step = w.steps[w.cursor];
-  const building = step.agent === 'implement' || step.agent === 'build';
-  const later = w.steps.slice(w.cursor + 1).some((s) => s.agent === 'implement' || s.agent === 'build');
-  return [
-    `\n\nThis is step ${w.cursor + 1} of ${w.steps.length} in the workflow above: ${step.title}. Its brief:\n\n${step.instructions}`,
-    building && later ? '\n\nLater steps build on yours: leave the tests passing, and say in your summary what you decided that they need to know.' : '',
-    building && !later ? '\n\nYours is the last step that changes the code, so your summary becomes the pull request description: describe the whole change on the branch, earlier steps included.' : '',
-  ].join('');
+/** The agents that have run on the ticket and what each reported. The Orchestrator sees whole reports; an agent sees them shortened. */
+function workflowSection(w: TicketWorkflow, forOrchestrator: boolean): string[] {
+  if (!w.agents.length) return [];
+  const max = forOrchestrator ? 6000 : 1500;
+  const parts = ['', '## Agents on this ticket so far', ''];
+  if (forOrchestrator) parts.push('You started these agents. Each ran in its own session on the branch; a read-only agent left nothing behind but its report.');
+  else parts.push('The Orchestrator running this ticket created each of these agents for one part of the work, as it created you. Each ran in its own session on the branch.');
+  const reports = new Map(w.reports.map((r) => [r.agent, r]));
+  for (const [i, a] of w.agents.entries()) {
+    if (i >= w.cursor) continue;
+    const report = reports.get(i)?.summary.trim() || '(No report.)';
+    parts.push('', `### ${i + 1}. ${a.name} (${a.writes ? 'writes' : 'read-only'})`, '', `Asked to: ${a.brief.replace(/\s+/g, ' ').slice(0, forOrchestrator ? 600 : 300)}`, '', 'Reported:', '', report.length > max ? `${report.slice(0, max)}…` : report);
+  }
+  const waiting = w.agents.slice(w.cursor + (forOrchestrator ? 0 : 1));
+  if (waiting.length) parts.push('', `Still to run${forOrchestrator ? '' : ' after you'}: ${waiting.map((a) => a.name).join(', ')}.`);
+  return parts;
 }
 
 /** The agents that see the findings of a code review that sent the ticket back. */
@@ -263,7 +272,7 @@ const SCREENSHOTS =
 const REWORK_AGENTS: AgentName[] = ['design', 'design-review', 'implement', 'build', 'code-review'];
 
 /** Whether an agent's run pushes its commits. */
-export const publishes = (agent: AgentName) => agent !== 'code-review' && agent !== 'planner';
+export const publishes = (agent: AgentName) => agent !== 'code-review' && agent !== 'orchestrator';
 
 const MAX_OPEN_TICKETS = 30;
 const MAX_OPEN_BODY = 600;
@@ -303,12 +312,19 @@ function taskLine(c: TaskContext): string {
           : '';
       return base + blocked + splitLine(c.split);
     }
-    case 'planner':
+    case 'orchestrator': {
+      const started = Boolean(c.workflow?.agents.length);
       return [
-        'Plan the workflow for this ticket and return it. Change nothing in the repository.',
-        reviewed ? `Changes were requested on the pull request (see the review feedback above): plan only the work those changes need, on top of what is already on branch \`${c.branch}\` (compare with \`git diff origin/${c.base}...HEAD\`).` : '',
-        `If a step writes a design doc, its path is \`${c.docPath}\`.`,
+        started ? "Read the agents' reports above and decide what happens next on this ticket." : 'Decide what this ticket needs and start the agents for it, or say why it should not be worked on.',
+        reviewed ? `Changes were requested on the pull request (see the review feedback above). Decide what those changes need, on top of what is already on branch \`${c.branch}\` (compare with \`git diff origin/${c.base}...HEAD\`), and finish again when they are done and checked.` : '',
+        `Agents work on branch \`${c.branch}\`; a design or notes document belongs at \`${c.docPath}\`. Change nothing in the repository yourself.`,
       ].filter(Boolean).join(' ');
+    }
+    case 'worker': {
+      const me = c.workflow?.agents[c.workflow.cursor];
+      if (!me) return 'Do what your role above describes.';
+      return `You are **${me.name}**. ${me.writes ? `Work on branch \`${c.branch}\` and commit what you change.` : 'You only read, run and report: nothing you change is kept.'}${reviewed ? ' The review feedback above is what the owner asked for on the pull request.' : ''} Your brief from the Orchestrator:\n\n${me.brief}`;
+    }
     case 'design':
       return [
         reviewed ? `Revise the design at \`${c.docPath}\` to cover the review feedback above, and commit it.` : '',
@@ -404,8 +420,8 @@ export function taskPrompt(c: TaskContext): string {
     '',
     'This folder is shared by every agent working on this ticket. Open an image with the Read tool. To add images, write them straight into `/work/media/` (no subfolders; PNG, JPEG, GIF or WebP; 10 MB each) and list each file you add in the result\'s `media` field with a caption saying what it shows (a sentence is usually enough; up to 1000 characters, line breaks allowed, when the image needs explaining). Files anywhere else are lost when you finish, and deleting a file here does not remove it from the store.',
   );
-  if (c.workflow) parts.push(...workflowSection(c.workflow));
-  parts.push('', '## Your task', taskLine(c) + (c.workflow ? stepLine(c.workflow) : ''));
+  if (c.workflow) parts.push(...workflowSection(c.workflow, c.agent === 'orchestrator'));
+  parts.push('', '## Your task', taskLine(c));
   return parts.join('\n');
 }
 

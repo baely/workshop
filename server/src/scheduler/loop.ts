@@ -15,7 +15,7 @@ import { check, HttpError } from '../http/util.ts';
 import { sweepExpiredTokens } from '../http/tokens.ts';
 import { getSettings } from '../settings.ts';
 import { activeTaskRunId, createTask, deleteTask, getTask, type TaskRow } from '../tasks.ts';
-import { activeRunId, activeRunIds, blockersOf, vcsFor, getRepo, getTicket, isAllowedTicket, labelsOf, openTicketsSql, priorityGraph, setBypassLimits, setPrioritised, setPush, stageKey, stepAgentOf, ticketInScope, workflowOf, type RepoRow, type TicketRow } from '../tickets.ts';
+import { activeRunId, activeRunIds, blockersOf, vcsFor, getRepo, getTicket, isAllowedTicket, labelsOf, openTicketsSql, priorityGraph, setBypassLimits, setPrioritised, setPush, stageKey, flowOf, pendingBrowser, pendingName, ticketInScope, workflowOf, type RepoRow, type TicketRow } from '../tickets.ts';
 import { agentSize, nextStep, parseLabels } from '../workflow/labels.ts';
 import { AGENT_INFO, TASK_AGENTS } from '../workflow/prompts.ts';
 import { allowanceBlock, apiCapBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, hostInSchedule, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, type ClockState, type HostLoad } from './gates.ts';
@@ -870,7 +870,7 @@ function ticketCandidates(s: Settings, now: number, opts: { ignoreMode?: boolean
   for (const t of rows) {
     const repo = repos.get(t.repo_id)!;
     if (!isAllowedTicket(t, repo) || !ticketInScope(t, repo) || active.has(t.id)) continue;
-    const step = nextStep(parseLabels(labelsOf(t)), true, stepAgentOf(t));
+    const step = nextStep(parseLabels(labelsOf(t)), true, flowOf(t, repo));
     if (!step) continue;
     if (step.kind === 'merge' && t.pr_status !== 'conflict') continue; // merged through the API, no agent needed
     const agent: AgentName = step.kind === 'merge' ? 'merge' : step.agent;
@@ -883,7 +883,7 @@ function ticketCandidates(s: Settings, now: number, opts: { ignoreMode?: boolean
     // A ticket held back for its own reasons keeps no connection.
     const cls = getAgent(agent);
     const gate: Gate = reason ? { blockedBy: reason, modelConnectionId: null, model: cls.model, billing: cls.billing } : agentGate(agent, t.bypass_limits ? bypassPool : pool, spentToday);
-    const size = agentSize(agent, parseLabels(labelsOf(t)), Boolean(t.ui));
+    const size = agentSize(agent, parseLabels(labelsOf(t)), agent === 'worker' ? pendingBrowser(t) : Boolean(t.ui));
     out.push({ ticket: t, repo, agent, mode, blockedBy: gate.blockedBy, hostId: null, size, slot: null, modelConnectionId: gate.modelConnectionId, model: gate.model, billing: gate.billing, pushed: Boolean(t.push), prioritised: Boolean(t.prioritised), bypassLimits: Boolean(t.bypass_limits), prioritisedFor, after: [], unblocks: graph.unblocks(t, repo), boosted, priority: stepPriority(step), repoPriority: repo.priority });
   }
   return out;
@@ -920,7 +920,7 @@ export function queueView(): QueueItem[] {
     ticketId: c.ticket.id,
     ticket: `${c.repo.full_name}#${c.ticket.number}`,
     title: c.ticket.title,
-    next: c.mode === 'delta' ? 'Re-classify requested changes' : AGENT_INFO[c.agent].label,
+    next: c.agent === 'worker' ? (pendingName(c.ticket) ?? AGENT_INFO.worker.label) : c.mode === 'delta' && c.agent === 'classifier' ? 'Re-classify requested changes' : AGENT_INFO[c.agent].label,
     blockedBy: c.blockedBy,
     push: c.ticket.push,
     prioritised: c.prioritised,

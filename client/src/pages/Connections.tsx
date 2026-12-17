@@ -587,14 +587,14 @@ function RepoRow({ repo, onChange }: { repo: RepoView; onChange: (id: number, bo
                 <option value="minor">All findings</option>
               </select>
             </label>
-            <label className="row small" title="How Workshop builds a ticket. Dynamic has the Planner choose the agents and steps for each ticket, ending in a code review; small tickets go straight to Build. A ticket keeps the shape it had when it was classified.">
+            <label className="row small" title="How Workshop builds a ticket. Dynamic has no fixed agents: an Orchestrator reads each ticket, creates the agents it needs, reads their reports and decides when the work is done. A ticket keeps the shape it had when it was classified.">
               <span className="muted" style={{ whiteSpace: 'nowrap' }}>
                 Pipeline shape
               </span>
               <select style={{ width: 'auto' }} value={draft.pipelineShape} onChange={(e) => setDraft({ ...draft, pipelineShape: e.target.value as PipelineShape })}>
                 <option value="staged">Staged: design, implementation</option>
                 <option value="build">Single Build agent</option>
-                <option value="dynamic">Dynamic: a workflow planned for each ticket</option>
+                <option value="dynamic">Dynamic: an Orchestrator creates the agents each ticket needs</option>
               </select>
             </label>
             <label className="row small" title="When the Design adversary reviews a design before implementation. Add the workshop/adversary label to a ticket to ask for it on that ticket, unless this is Never.">

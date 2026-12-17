@@ -70,7 +70,6 @@ export interface ProjectionSections {
 const STAGE_COUNT: Record<Stage | 'new', string> = {
   new: 'to classify',
   reclassify: 'to re-classify',
-  plan: 'to plan',
   workflow: 'in a workflow',
   design: 'in design',
   'design-review': 'in design review',

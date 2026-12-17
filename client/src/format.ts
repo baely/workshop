@@ -2,7 +2,8 @@ import type { AgentName, PipelineShape, RunStatus, RunView, Stage, TaskSummary, 
 
 export const AGENT_LABEL: Record<AgentName, string> = {
   classifier: 'Classifier',
-  planner: 'Planner',
+  orchestrator: 'Orchestrator',
+  worker: 'Workflow agent',
   design: 'Design',
   'design-review': 'Design adversary',
   implement: 'Implementation',
@@ -37,7 +38,6 @@ export function taskState(t: Pick<TaskSummary, 'closed' | 'latest'>): { label: s
 }
 
 export const STAGE_TEXT: Record<Stage, string> = {
-  plan: 'Plan the workflow',
   workflow: 'Workflow',
   design: 'Design',
   'design-review': 'Design review',
@@ -52,6 +52,9 @@ export const STAGE_TEXT: Record<Stage, string> = {
 
 /** How a repository builds its tickets, as the ticket page and the Usage page name it. */
 export const SHAPE_TEXT: Record<PipelineShape, string> = { staged: 'Staged', build: 'Single Build agent', dynamic: 'Dynamic workflow' };
+
+/** What a run is called: the name the Orchestrator gave a workflow agent, otherwise the agent's own. */
+export const runAgent = (run: Pick<RunView, 'agent' | 'role'>) => run.role ?? AGENT_LABEL[run.agent];
 
 export const RUN_STATUS: Record<RunStatus, { label: string; tone: Tone }> = {
   queued: { label: 'Queued', tone: 'idle' },

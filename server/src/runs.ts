@@ -22,6 +22,8 @@ export interface RunRow {
   mode: 'normal' | 'delta';
   attempt: number;
   environment_id: number | null;
+  /** A workflow agent's run: the name the Orchestrator gave it. */
+  role: string | null;
   model_connection_id: number | null;
   model: string;
   /** Claude Code's version, from the session's init event; null for Codex and older runs. */
@@ -126,6 +128,7 @@ export function toView(r: ViewRow): RunView {
     ticketUrl: r.ticket_id === null ? null : r.ticket_url,
     repo: r.full_name,
     environmentId: r.environment_id,
+    role: r.role,
     task: r.task_id === null ? null : { id: r.task_id, title: r.task_title ?? '' },
     prompt: r.task_id === null ? null : r.prompt,
     result: taskResultOf(r),

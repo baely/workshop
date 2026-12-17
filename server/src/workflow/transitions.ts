@@ -1,9 +1,8 @@
 import type { AgentName, DesignAdversary, PipelineShape, ReworkOn, Size, TicketWorkflow } from '../api-types.ts';
 import { joinRefs } from '../scheduler/gates.ts';
 import { addNeeds, applyEdits, label, labelDiff, moveTo, parseLabels, setSize, stageAfterClassify, stageAfterDesign, STAGE_OF_AGENT, type TicketState } from './labels.ts';
-import { currentStep, defaultWorkflow, isBuilder, moveCursor, parseWorkflow, sendBackStep, startWorkflow, stepRef } from './plan.ts';
-import { AGENT_INFO } from './prompts.ts';
-import type { AgentResult, ClassifierResult, Finding, Noticed, Part, PlannerResult, Rescue, ReviewResult, Rework, WorkResult } from './schemas.ts';
+import { emptyWorkflow, extendWorkflow, finishRefusal, finishWorkflow, MAX_REPORT, overBudget, parseAgents, pendingAgent, queueAgents, recordReport, wroteCode } from './plan.ts';
+import type { AgentResult, ClassifierResult, Finding, Noticed, OrchestratorResult, Part, Rescue, ReviewResult, Rework, WorkResult } from './schemas.ts';
 
 /** Everything Workshop should do after a successful agent run. Pure, so every transition is unit-tested. */
 export interface Plan {
@@ -47,8 +46,10 @@ export interface Plan {
   reviewNotes?: string;
   /** Put `reviewNotes` first: problems the rework should have fixed remain. */
   flagged?: boolean;
-  /** Write the ticket's workflow (the dynamic shape): a new one, or the same one with its cursor moved. Null clears it. */
+  /** Write the ticket's workflow (the dynamic shape): more agents queued, a report recorded, or the round finished. */
   workflow?: TicketWorkflow | null;
+  /** The Orchestrator finished: describe the pull request with this instead of an Implementation summary. `changed` is false when no agent pushed anything this round. */
+  pr?: { summary: string; tests?: string; changed: boolean };
   /** Write the code review findings to open as tickets once the work is pushed to the default branch; null clears them. */
   followUps?: Finding[] | null;
 }
@@ -82,13 +83,15 @@ export interface PlanContext {
   designAdversary?: DesignAdversary;
   /** The ticket's pipeline shape; the repository's, for a Classifier run on a new ticket. */
   shape: PipelineShape;
-  /** The ticket's stored workflow, if it has one. It applies while the ticket is in the workflow stage. */
+  /** The ticket's stored workflow, if it has one (the dynamic shape). */
   workflow?: TicketWorkflow | null;
-  /** This run's id, recorded in the workflow's history. */
+  /** This run's id, recorded with a workflow agent's report. */
   runId?: string;
+  /** The ticket already has its branch. */
+  hasBranch?: boolean;
 }
 
-const NEXT_TEXT = { implement: 'implementation', build: 'build', design: 'design', 'design-review': 'design review', plan: 'the Planner plans a workflow for it', workflow: 'its workflow (Build, then the code review)' } as const;
+const NEXT_TEXT = { implement: 'implementation', build: 'build', design: 'design', 'design-review': 'design review' } as const;
 
 /** Backstop on automatic send-backs per review round, in case every review finds a new problem. */
 export const MAX_REWORKS = 3;
@@ -181,15 +184,14 @@ function combine(...edits: { add: string[]; remove: string[] }[]) {
 
 export function planTransition(ctx: PlanContext, result: AgentResult): Plan {
   if (ctx.agent === 'classifier') return planClassifier(ctx, result as ClassifierResult);
+  if (ctx.agent === 'orchestrator') return planOrchestrator(ctx, result as OrchestratorResult);
+  if (ctx.agent === 'worker') return planWorker(ctx, result as WorkResult);
   const r = result as WorkResult;
   if (r.outcome === 'failed') return { add: [], remove: [], failure: r.summary };
-  // Keep partial work on the branch so you can see it while answering. The Code reviewer and the Planner have nothing to keep.
-  if (r.outcome === 'needs_info') return { add: [label.needsInfo], remove: [], publish: ctx.agent !== 'code-review' && ctx.agent !== 'planner', comment: questionsComment(ctx, r.questions) };
+  // Keep partial work on the branch so you can see it while answering. The Code reviewer has nothing to keep.
+  if (r.outcome === 'needs_info') return { add: [label.needsInfo], remove: [], publish: ctx.agent !== 'code-review', comment: questionsComment(ctx, r.questions) };
   // Partial work is kept, as with needs_info; the stage runs again once the prerequisites close.
   if (r.outcome === 'blocked') return { ...planWait(ctx.agent, r.blocked_by ?? [], r.raise_blockers ?? [], r.summary), publish: true };
-
-  if (ctx.agent === 'planner') return planPlanner(ctx, r as PlannerResult);
-  if (inWorkflow(ctx)) return planWorkflowStep(ctx, r);
 
   const doc = `[\`${ctx.docPath}\`](${ctx.docUrl})`;
   switch (ctx.agent) {
@@ -296,8 +298,8 @@ function finishReview(ctx: PlanContext, review: ReviewResult, qualifying: Findin
 function planReconcile(ctx: PlanContext, r: WorkResult): Plan {
   const rescue = ctx.rescue;
   if (!rescue) return { add: [], remove: [], failure: 'Nothing to reconcile: Workshop has no saved work for this ticket. Move it to another stage.' };
-  // A workflow step's work goes back to the workflow, whose cursor still points at that step.
-  const stage = currentStep(ctx.workflow)?.agent === rescue.agent ? 'workflow' : STAGE_OF_AGENT[rescue.agent]!;
+  // A workflow agent's work goes back to the workflow, whose cursor still points at that agent.
+  const stage = rescue.agent === 'worker' ? 'workflow' : STAGE_OF_AGENT[rescue.agent]!;
   const asBefore = applyEdits(ctx.labels, moveTo(ctx.labels, stage));
   const inner = planTransition({ ...ctx, agent: rescue.agent, mode: rescue.mode, labels: asBefore, state: parseLabels(asBefore), rescue: undefined }, rescue.result);
   const merged = `The Merge agent merged the saved work from \`${rescue.branch}\` into this branch:\n\n${r.summary}`;
@@ -347,8 +349,6 @@ function planClassifier(ctx: PlanContext, r: ClassifierResult): Plan {
   const next = stageAfterClassify(size, ctx.shape);
   const what = ctx.mode === 'delta' ? 'the requested changes' : 'this ticket';
   return {
-    // A dynamic ticket starts a new workflow: Workshop's default for a small change, otherwise the Planner's, once it has run.
-    ...(ctx.shape === 'dynamic' ? { workflow: next === 'workflow' ? defaultWorkflow() : null } : {}),
     ...combine(setSize(ctx.labels, size), moveTo(ctx.labels, next), addNeeds(ctx.labels, r.capabilities ?? []), { add: [], remove: ctx.labels.filter((l) => l === label.tooBig) }),
     createBranch: ctx.mode === 'normal',
     shape: ctx.shape,
@@ -359,90 +359,79 @@ function planClassifier(ctx: PlanContext, r: ClassifierResult): Plan {
   };
 }
 
-/** Whether this run is the current step of the ticket's workflow. A ticket moved to another stage by hand follows that stage instead. */
-const inWorkflow = (ctx: PlanContext) => ctx.state.stage === 'workflow' && currentStep(ctx.workflow)?.agent === ctx.agent;
+const kind = (a: { writes: boolean }) => (a.writes ? 'writes' : 'read-only');
 
-const stepName = (w: TicketWorkflow, index: number) => `${stepRef(w, index)}, ${w.steps[index].title} (${AGENT_INFO[w.steps[index].agent].label})`;
-
-/** The steps as a numbered Markdown list, for the ticket. */
-export function formatWorkflow(w: Pick<TicketWorkflow, 'steps'>): string {
-  return w.steps.map((s, i) => `${i + 1}. **${AGENT_INFO[s.agent].label}**: ${s.title}`).join('\n');
-}
-
-/** The Planner returned a workflow: store it and start on its first step. */
-function planPlanner(ctx: PlanContext, r: PlannerResult): Plan {
-  const planned = parseWorkflow(r.workflow);
-  if (typeof planned === 'string') return { add: [], remove: [], failure: planned };
-  const workflow = startWorkflow(planned, ctx.runId ?? null);
-  return {
-    ...moveTo(ctx.labels, 'workflow'),
-    workflow,
-    comment: [
-      `Workshop planned this ticket's workflow:`,
-      formatWorkflow(workflow),
-      cut((planned.rationale || r.summary).trim(), MAX_SUMMARY),
-      `Next: ${stepName(workflow, 0)}. To change the plan, say how in a comment and move the ticket to \`${label.stage('plan')}\`.`,
-    ].filter(Boolean).join('\n\n'),
-  };
+/** The agents as a Markdown list, numbered by their place in the whole workflow. */
+export function formatAgents(agents: { name: string; brief: string; writes: boolean }[], from = 0): string {
+  return agents.map((a, i) => `${from + i + 1}. **${a.name}** (${kind(a)}): ${cut(a.brief.replace(/\s+/g, ' ').trim(), 300)}`).join('\n');
 }
 
 /**
- * A step of the ticket's workflow finished. Work steps push and move on. A review step sends the ticket back to an
- * earlier step while reworks are left, moves on when it isn't the last, and otherwise ends the workflow as the
- * Code reviewer ends any ticket: with the pull request, or the push to the default branch.
+ * The Orchestrator decided what happens next on a dynamic ticket. It is the only agent the shape defines: it gates the
+ * ticket (reject, needs_info, blocked), makes up the agents the work needs (run), and says when the work is done (finish).
+ * Workshop keeps the loop bounded and refuses a finish with nothing built or with unchecked changes.
  */
-function planWorkflowStep(ctx: PlanContext, r: WorkResult): Plan {
-  const w = ctx.workflow!;
-  const at = w.cursor;
-  const step = w.steps[at];
-  const done = { runId: ctx.runId ?? '', summary: r.summary };
-  const last = at === w.steps.length - 1;
-  if (step.agent !== 'code-review') {
-    const next = moveCursor(w, at + 1, done);
-    const doc = step.agent === 'design' || step.agent === 'design-review' ? `\n\nDesign: [\`${ctx.docPath}\`](${ctx.docUrl})` : '';
-    // The last step is always a review, but a workflow edited by hand may not end in one: review it as a plain ticket.
-    const move = last ? moveTo(ctx.labels, 'code-review') : { add: [], remove: [] };
+function planOrchestrator(ctx: PlanContext, r: OrchestratorResult): Plan {
+  const w = ctx.workflow ?? emptyWorkflow();
+  const stay = ctx.state.stage === 'workflow' ? { add: [], remove: [] } : moveTo(ctx.labels, 'workflow');
+  if (r.action === 'needs_info') return { add: [label.needsInfo], remove: [], shape: 'dynamic', comment: questionsComment(ctx, r.questions) };
+  if (r.action === 'blocked') return { ...planWait(ctx.agent, r.blocked_by ?? [], [], r.summary), shape: 'dynamic' };
+  if (r.action === 'reject') {
     return {
-      ...move,
-      publish: true,
-      ...(isBuilder(step.agent) ? { handOff: true } : {}),
+      add: [label.skip],
+      remove: moveTo(ctx.labels, null).remove,
+      shape: 'dynamic',
+      ...(ctx.hasBranch ? {} : { deleteMedia: true }),
+      comment: `Workshop won't work on this ticket: ${r.summary}\n\nRemove the \`${label.skip}\` label to have it looked at again.`,
+    };
+  }
+  if (r.action === 'run') {
+    const agents = parseAgents(r.agents);
+    if (typeof agents === 'string') return { add: [], remove: [], failure: agents };
+    const over = overBudget(w, agents.length);
+    if (over) {
+      // A loop that doesn't converge stops for you instead of running on. Removing the label gives it a fresh budget.
+      return {
+        ...stay,
+        add: [...stay.add, label.needsInfo],
+        shape: 'dynamic',
+        workflow: extendWorkflow(w),
+        comment: `@${ctx.author} Workshop paused this ticket's workflow: ${over}. Its latest note:\n\n${cut(r.summary.trim(), MAX_SUMMARY)}\n\nRemove the \`${label.needsInfo}\` label to let it carry on, or say what to do differently in a comment first.`,
+      };
+    }
+    const next = queueAgents(w, agents, r.summary);
+    return {
+      ...stay,
+      shape: 'dynamic',
+      createBranch: !ctx.hasBranch,
       workflow: next,
-      comment: `Finished ${stepName(w, at)}.${doc}\n\n${cut(r.summary.trim(), MAX_SUMMARY)}\n\nNext: ${last ? 'code review' : stepName(w, at + 1)}.`,
+      comment: [cut(r.summary.trim(), MAX_SUMMARY), `Workshop starts ${agents.length === 1 ? 'this agent' : 'these agents, one after another'}:`, formatAgents(agents, w.agents.length), `Next: ${agents[0].name}.`].join('\n\n'),
     };
   }
-  const { on, review, qualifying, count, sendBack } = judgeReview(ctx, r as ReviewResult);
-  const target = sendBack ? sendBackStep(w, at, qualifying) : null;
-  if (target !== null) {
-    return {
-      add: [],
-      remove: [],
-      rework: { count: count + 1, findings: qualifying, handoffRunId: ctx.handoffRunId },
-      followUps: null,
-      workflow: moveCursor(w, target, { ...done, sentBackTo: target }),
-      comment: [
-        `The review in ${stepName(w, at)} found ${problems(qualifying.length, on)}, so Workshop sends this ticket back to ${stepName(w, target)} (rework ${count + 1} of ${MAX_REWORKS}):`,
-        formatFindings(qualifying),
-        cut(r.summary.trim(), MAX_SUMMARY),
-        `Next: ${stepName(w, target)}.`,
-      ].filter(Boolean).join('\n\n'),
-    };
+  const refusal = finishRefusal(w, Boolean(ctx.hasPr));
+  if (refusal) return { add: [], remove: [], failure: refusal };
+  const pr = { summary: r.pull_request!.summary.trim(), ...(r.pull_request!.tests?.trim() ? { tests: r.pull_request!.tests.trim() } : {}), changed: wroteCode(w) };
+  const done = finishWorkflow(w, r.summary);
+  if (ctx.pushToDefault && !ctx.hasPr) {
+    return { ...moveTo(ctx.labels, 'merge'), shape: 'dynamic', workflow: done, noPr: true, merge: true, followUps: null, comment: `${cut(pr.summary, MAX_SUMMARY)}\n\nNext: Workshop pushes this to the default branch.` };
   }
-  if (!last) {
-    const findings = review.findings ?? [];
-    return {
-      add: [],
-      remove: [],
-      // The count carries on through the round, but the next steps have nothing of this review's to fix.
-      ...(ctx.rework ? { rework: { ...ctx.rework, count, findings: [] } } : {}),
-      workflow: moveCursor(w, at + 1, done),
-      comment: [
-        `Finished ${stepName(w, at)}.`,
-        qualifying.length ? exhaustedText(on) : '',
-        cut(r.summary.trim(), MAX_SUMMARY),
-        findings.length ? formatFindings(findings) : 'No problems found.',
-        `Next: ${stepName(w, at + 1)}.`,
-      ].filter(Boolean).join('\n\n'),
-    };
-  }
-  return { ...finishReview(ctx, review, qualifying, on), workflow: moveCursor(w, w.steps.length, done) };
+  return { ...moveTo(ctx.labels, 'pr-review'), shape: 'dynamic', workflow: done, openPr: true, pr };
+}
+
+/** One of the Orchestrator's agents finished: keep its report for the Orchestrator and the agents after it, and move on. */
+function planWorker(ctx: PlanContext, r: WorkResult): Plan {
+  const w = ctx.workflow;
+  const agent = pendingAgent(w);
+  if (!w || !agent) return { add: [], remove: [], failure: 'This ticket has no workflow agent waiting to run. Move it back to the workflow stage and the Orchestrator decides what it needs.' };
+  if (r.outcome === 'failed') return { add: [], remove: [], failure: r.summary };
+  if (r.outcome === 'needs_info') return { add: [label.needsInfo], remove: [], publish: agent.writes, comment: questionsComment(ctx, r.questions) };
+  const next = recordReport(w, ctx.runId ?? '', r.summary);
+  const after = pendingAgent(next);
+  return {
+    add: [],
+    remove: [],
+    publish: agent.writes,
+    workflow: next,
+    comment: `**${agent.name}** (${kind(agent)}) finished${agent.writes ? ' and its work is pushed' : ''}.\n\n${cut(r.summary.trim(), MAX_REPORT)}${r.tests ? `\n\n**Tests:** ${r.tests}` : ''}\n\nNext: ${after ? after.name : "the Orchestrator reads the reports and decides what happens next"}.`,
+  };
 }

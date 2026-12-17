@@ -1592,57 +1592,62 @@ describe('runner', () => {
       expect(ticketLabels()).toContain(label.stage('pr-review'));
     });
 
-    it('runs a dynamic ticket through the Planner and each step of its workflow, with a review sending it back to an earlier step', async () => {
-      const workflow = () => JSON.parse(one<{ workflow: string }>('SELECT workflow FROM tickets WHERE id = 1')!.workflow) as { cursor: number; steps: { agent: string }[]; history: object[] };
-      run("UPDATE tickets SET labels = '[]', workflow = NULL WHERE id = 1");
+    it('runs a dynamic ticket with no Classifier: the Orchestrator creates agents, reads their reports, and finishes with the pull request', async () => {
+      const workflow = () => JSON.parse(one<{ workflow: string }>('SELECT workflow FROM tickets WHERE id = 1')!.workflow) as { cursor: number; agents: { name: string }[]; reports: { summary: string }[] };
+      const next = () => ticketView(getTicket(1)!, getRepo(1)!).next;
+      const system = (env: FakeEnv) => env.spec('run')!.files!['.workshop/system.md'] as string;
+      const orchestrate = async (res: object) => {
+        const env = new FakeEnv({ prepare: ['ok'], run: [result(res)] });
+        fake.env = env;
+        expect((await settle(go('orchestrator'))).status).toBe('succeeded');
+        expect(env.spec('publish')).toBeUndefined(); // the Orchestrator commits nothing
+        return env;
+      };
+      run("UPDATE tickets SET labels = '[]', workflow = NULL, branch = NULL WHERE id = 1");
       run("UPDATE repos SET pipeline_shape = 'dynamic'");
-      await classify({ decision: 'accept', size: 'm', reason: 'Touches the theme system.' });
-      expect(ticketLabels()).toEqual(expect.arrayContaining([label.size('m'), label.stage('plan')]));
+      // No size, no stage: the queue hands a new ticket straight to the Orchestrator.
+      expect(next()).toBe('Orchestrator plans the work');
+
+      const builder = { name: 'Theme builder', role: 'You are a careful CSS engineer.', brief: 'Add the dark theme with CSS variables.', writes: true };
+      const checker = { name: 'Contrast checker', role: 'You check colour contrast.', brief: 'Check every colour pair. Report the ratios.', writes: false };
+      const first = await orchestrate({ action: 'run', summary: 'Build the theme, then check contrast.', agents: [builder, checker] });
+      expect(prompt(first)).toContain('Decide what this ticket needs');
       expect(shape()).toBe('dynamic');
+      expect(ticketLabels()).toEqual([label.stage('workflow')]); // never sized
+      expect(fake.vcs.createBranch).toHaveBeenCalledWith(expect.anything(), 'workshop/3-add-dark-mode', expect.anything());
+      expect(fake.tickets.comment).toHaveBeenCalledWith(expect.anything(), 3, expect.stringContaining('1. **Theme builder** (writes)'));
+      expect(next()).toBe('Theme builder (agent 1 of 2)');
 
-      const planner = new FakeEnv({
-        prepare: ['ok'],
-        run: [result({ outcome: 'done', summary: 'Design, then build.', workflow: { rationale: 'The palette is a real choice.', steps: [
-          { agent: 'design', title: 'Choose the palette', instructions: 'Decide how themes are stored.' },
-          { agent: 'implement', title: 'Add the theme', instructions: 'Implement the design.' },
-        ] } })],
-      });
-      fake.env = planner;
-      expect((await settle(go('planner'))).status).toBe('succeeded');
-      expect(planner.spec('publish')).toBeUndefined(); // the Planner commits nothing
-      expect(prompt(planner)).toContain('Plan the workflow for this ticket');
-      expect(ticketLabels()).toContain(label.stage('workflow'));
-      expect(workflow().steps.map((s) => s.agent)).toEqual(['design', 'implement', 'code-review']);
-      expect(fake.tickets.comment).toHaveBeenCalledWith(expect.anything(), 3, expect.stringContaining('1. **Design**: Choose the palette'));
-      // The queue reads the next agent from the stored workflow.
-      expect(ticketView(getTicket(1)!, getRepo(1)!).next).toBe('Design: Choose the palette (step 1 of 3)');
+      const built = await work('worker', 'Added the dark theme.');
+      expect(system(built)).toMatch(/^You are a careful CSS engineer\./); // the role the Orchestrator wrote leads the system prompt
+      expect(system(built)).toContain('Commit your work locally');
+      expect(prompt(built)).toContain('You are **Theme builder**');
+      expect(one<{ role: string }>("SELECT role FROM runs WHERE agent = 'worker' ORDER BY started_at DESC LIMIT 1")!.role).toBe('Theme builder');
+      expect(next()).toBe('Contrast checker (agent 2 of 2)');
 
-      const design = await work('design', 'Themes live in CSS variables.');
-      expect(prompt(design)).toContain('This is step 1 of 3 in the workflow above: Choose the palette.');
-      expect(ticketLabels()).toContain(label.stage('workflow'));
-      expect(workflow().cursor).toBe(1);
+      const checked = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'The link colour fails at 2.9:1.' })] });
+      fake.env = checked;
+      expect((await settle(go('worker'))).status).toBe('succeeded');
+      expect(checked.spec('publish')).toBeUndefined(); // a read-only agent pushes nothing
+      expect(system(checked)).toContain('Nothing you change or commit here is pushed');
+      expect(prompt(checked)).toContain('Added the dark theme.');
+      expect(next()).toBe("Orchestrator reads the agents' reports");
 
-      const build = await work('implement', 'Added the dark theme.');
-      expect(prompt(build)).toContain('Its summary: Themes live in CSS variables.');
-      expect(workflow().cursor).toBe(2);
+      // The Orchestrator reads the reports and creates an agent that didn't exist a moment ago.
+      const second = await orchestrate({ action: 'run', summary: 'Fix the link colour.', agents: [{ ...builder, name: 'Link colour fixer', brief: 'Raise the link contrast to 4.5:1.' }, checker] });
+      expect(prompt(second)).toContain('The link colour fails at 2.9:1.');
+      expect(workflow().agents.map((a) => a.name)).toEqual(['Theme builder', 'Contrast checker', 'Link colour fixer', 'Contrast checker']);
+      await work('worker', 'Raised the link contrast.', { before: 'bbb', after: 'ccc', ahead: 2 });
+      fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'All pairs pass.' })] });
+      await settle(go('worker'));
+      expect(workflow().cursor).toBe(4);
 
-      // A severe implementation finding goes back to the implement step, not to a stage label.
-      await review([severe()]);
-      expect(ticketLabels()).toContain(label.stage('workflow'));
-      expect(workflow().cursor).toBe(1);
-      expect(fake.vcs.openPullRequest).not.toHaveBeenCalled();
-
-      const fix = await work('implement', 'Added the dark theme, guarded.', { before: 'bbb', after: 'ccc', ahead: 2 });
-      expect(prompt(fix)).toContain('## Code review findings to fix');
-      expect(workflow().cursor).toBe(2);
-
-      await review([]);
+      await orchestrate({ action: 'finish', summary: 'Built and checked.', pull_request: { summary: 'Adds a dark theme with accessible contrast.', tests: 'npm test: 40 passed' } });
       const body = fake.vcs.openPullRequest.mock.calls[0][1].body as string;
-      expect(body).toContain('Added the dark theme, guarded.');
-      expect(body).toContain('**Design:**');
-      expect(ticketLabels()).toContain(label.stage('pr-review'));
-      expect(workflow().cursor).toBe(3);
-      expect(workflow().history).toHaveLength(5);
+      expect(body).toContain('Adds a dark theme with accessible contrast.');
+      expect(body).toContain('**Tests:** npm test: 40 passed');
+      expect(ticketLabels()).toEqual([label.stage('pr-review')]);
+      expect(workflow().reports).toHaveLength(4);
     });
 
     it('finishes a staged ticket on staged when the repository flips to build mid-pipeline', async () => {

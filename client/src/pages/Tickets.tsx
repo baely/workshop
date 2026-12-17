@@ -9,8 +9,8 @@ import { STAGE_TEXT, ticketStatus } from '../format.ts';
 
 export const COLUMNS: { title: string; match: (t: TicketView) => boolean }[] = [
   { title: 'To classify', match: (t) => t.stage === null || t.stage === 'reclassify' },
-  // A dynamic ticket stays in one column while its workflow's steps run; the card says which step is next.
-  { title: 'Workflow', match: (t) => t.stage === 'plan' || t.stage === 'workflow' },
+  // A dynamic ticket stays in one column while the Orchestrator's agents work on it; the card says who is next.
+  { title: 'Workflow', match: (t) => t.stage === 'workflow' },
   { title: 'Design', match: (t) => t.stage === 'design' },
   { title: 'Design review', match: (t) => t.stage === 'design-review' },
   { title: 'Implementation', match: (t) => t.stage === 'implement' },

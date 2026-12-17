@@ -835,7 +835,7 @@ describe('pipeline shape', () => {
     }
     const dynamic = await put({ pipelineShape: 'dynamic' });
     expect(dynamic.body.pipelineShape).toBe('dynamic');
-    expect(fakeTickets.ensureLabels.mock.calls.at(-1)![1].map((l: { name: string }) => l.name)).toEqual(expect.arrayContaining(['workshop/stage:plan', 'workshop/stage:workflow']));
+    expect(fakeTickets.ensureLabels.mock.calls.at(-1)![1].map((l: { name: string }) => l.name)).toEqual(expect.arrayContaining(['workshop/stage:workflow']));
     await put({ pipelineShape: 'build' });
     expect(one('SELECT pipeline_shape, priority FROM repos WHERE id = ?', id)).toEqual({ pipeline_shape: 'build', priority: 0 });
   });

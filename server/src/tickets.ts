@@ -1,4 +1,4 @@
-import type { AgentName, TicketWorkflow, DependencyGraph, OutsidePullView, RepoAuthors, DependencyNode, Push, RepoSelection, PipelineShape, DesignAdversary, RepoView, ReworkOn, TicketRefView, TicketView, Topic } from './api-types.ts';
+import type { TicketWorkflow, DependencyGraph, OutsidePullView, RepoAuthors, DependencyNode, Push, RepoSelection, PipelineShape, DesignAdversary, RepoView, ReworkOn, TicketRefView, TicketView, Topic } from './api-types.ts';
 import { all, one, run } from './db.ts';
 import { bus, publish } from './events.ts';
 import { getConnection, ticketsOf, vcsOf } from './providers/index.ts';
@@ -7,8 +7,8 @@ import { mediaCount } from './media.ts';
 import { getSettings } from './settings.ts';
 import { dependencyBlock, implicitPriority, inScope, waitingCounts } from './scheduler/gates.ts';
 import type { FollowUps, Handoff, Rescue, Rework } from './workflow/schemas.ts';
-import { branchFor, describeStep, label, nextStep, parseLabels } from './workflow/labels.ts';
-import { currentStep } from './workflow/plan.ts';
+import { branchFor, describeStep, label, nextStep, parseLabels, type Flow } from './workflow/labels.ts';
+import { pendingAgent } from './workflow/plan.ts';
 
 export interface RepoRow {
   id: number;
@@ -168,16 +168,30 @@ export const linkRef = (link: TicketLink, repo: RepoRow) => (link.repo.toLowerCa
 
 /** The ticket's workflow in the dynamic shape, if one is stored. */
 export const workflowOf = (t: Pick<TicketRow, 'workflow'>): TicketWorkflow | null => (t.workflow ? JSON.parse(t.workflow) : null);
-/** The agent of the workflow's current step, or null with no workflow or a finished one (the Planner runs then). */
-export const stepAgentOf = (t: Pick<TicketRow, 'workflow'>): AgentName | null => currentStep(workflowOf(t))?.agent ?? null;
+/** The name the Orchestrator gave the workflow agent that runs next. */
+export const pendingName = (t: Pick<TicketRow, 'workflow'>) => pendingAgent(workflowOf(t))?.name ?? null;
+/** Whether the workflow agent that runs next asked for a browser. */
+export const pendingBrowser = (t: Pick<TicketRow, 'workflow'>) => Boolean(pendingAgent(workflowOf(t))?.browser);
 
 /**
- * The stage a ticket is at, as stored with a push: the stage label, or 'new' when it has none. Each step of a
- * workflow counts as a stage of its own, so "Run next stage" runs one step.
+ * What the dynamic shape adds to the ticket's labels for `nextStep`: 'work' while an agent the Orchestrator queued waits
+ * to run, 'orchestrate' when it is the Orchestrator's turn, null for a ticket in another shape. A ticket nothing has
+ * worked on yet takes its repository's shape; once an agent has, it keeps its own.
+ */
+export function flowOf(t: Pick<TicketRow, 'workflow' | 'pipeline_shape' | 'labels'>, repo: Pick<RepoRow, 'pipeline_shape'>): Flow {
+  const state = parseLabels(JSON.parse(t.labels));
+  const shape = t.pipeline_shape ?? (state.stage === null && state.size === null ? repo.pipeline_shape : 'staged');
+  if (shape !== 'dynamic') return null;
+  return state.stage === 'workflow' && pendingAgent(workflowOf(t)) ? 'work' : 'orchestrate';
+}
+
+/**
+ * The stage a ticket is at, as stored with a push: the stage label, or 'new' when it has none. Each agent of a
+ * workflow, and each Orchestrator decision, counts as a stage of its own, so "Run next stage" runs one.
  */
 export const stageKey = (labels: string[], workflow: TicketWorkflow | null = null) => {
   const stage = parseLabels(labels).stage ?? 'new';
-  return stage === 'workflow' && workflow ? `workflow:${workflow.cursor}` : stage;
+  return stage === 'workflow' && workflow ? `workflow:${workflow.cursor}:${workflow.rounds}` : stage;
 };
 
 export function setPush(t: TicketRow, push: Push | null) {
@@ -459,7 +473,7 @@ export function ticketView(t: TicketRow, repo: RepoRow, graph: PriorityGraph = p
   const labels = labelsOf(t);
   const state = parseLabels(labels);
   const workflow = workflowOf(t);
-  const step = nextStep(state, t.state === 'open', stepAgentOf(t));
+  const step = nextStep(state, t.state === 'open', flowOf(t, repo));
   const inScoped = ticketInScope(t, repo);
   const next = step && !inScoped
     ? 'Not nominated'
@@ -480,7 +494,7 @@ export function ticketView(t: TicketRow, repo: RepoRow, graph: PriorityGraph = p
     state: t.state,
     labels,
     size: state.size,
-    pipelineShape: state.size ? shapeOf(t) : null,
+    pipelineShape: state.size || t.pipeline_shape ? shapeOf(t) : null,
     workflow: shapeOf(t) === 'dynamic' ? workflow : null,
     stage: state.stage,
     needsInfo: state.needsInfo,

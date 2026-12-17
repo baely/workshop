@@ -1,8 +1,8 @@
-import type { AgentName, Finding, Size, WorkflowStep } from '../api-types.ts';
+import type { AgentName, Finding, Size, WorkflowAgent } from '../api-types.ts';
 
 export type { Finding };
 import { CAPABILITIES, SIZES, type Capability } from './labels.ts';
-import { MAX_STEPS, MAX_STEP_INSTRUCTIONS, MAX_STEP_TITLE, parseWorkflow, WORKFLOW_AGENTS } from './plan.ts';
+import { MAX_BATCH, MAX_BRIEF, MAX_NAME, MAX_ROLE, parseAgents } from './plan.ts';
 
 /** One of the smaller tickets a large ticket is broken into. */
 export interface Part {
@@ -93,12 +93,22 @@ export interface ReviewResult extends WorkResult {
   findings?: Finding[];
 }
 
-/** The Planner's result: the workflow for the ticket, as data Workshop checks before running it (done only). */
-export interface PlannerResult extends WorkResult {
-  workflow?: { rationale?: string; steps: WorkflowStep[] };
+/** The Orchestrator's result: what happens next on a ticket in the dynamic shape. */
+export interface OrchestratorResult {
+  /** run: start these agents. finish: the work is done, hand it over. reject: don't work on this ticket. */
+  action: 'run' | 'finish' | 'needs_info' | 'reject' | 'blocked';
+  /** What it decided and why. Posted to the ticket. */
+  summary: string;
+  questions?: string[];
+  blocked_by?: number[];
+  /** The agents to start, in order (run only). */
+  agents?: WorkflowAgent[];
+  /** The pull request's description (finish only). */
+  pull_request?: { summary: string; tests?: string };
+  harness_problems?: HarnessProblem[];
 }
 
-export type AgentResult = ClassifierResult | WorkResult | ReviewResult | PlannerResult;
+export type AgentResult = ClassifierResult | WorkResult | ReviewResult | OrchestratorResult;
 
 /** `tickets.rework`: automatic reworks this review round, and the findings to fix. */
 export interface Rework {
@@ -219,44 +229,66 @@ const REVIEW_SCHEMA = {
   required: [...WORK_SCHEMA.required, 'findings'],
 };
 
-const PLANNER_SCHEMA = {
+const ORCHESTRATOR_SCHEMA = {
   type: 'object',
   properties: {
-    outcome: WORK_SCHEMA.properties.outcome,
-    summary: { type: 'string', description: 'One or two sentences on the plan. Posted to the ticket with the steps.' },
+    action: {
+      type: 'string',
+      enum: ['run', 'finish', 'needs_info', 'reject', 'blocked'],
+      description:
+        'run: start the agents listed in agents; you decide again once they have all reported. finish: the work is done and checked; Workshop opens or updates the pull request from pull_request. needs_info: you need a decision from the owner. reject: this ticket is not work an agent can do. blocked: another open ticket has to be finished first.',
+    },
+    summary: { type: 'string', description: 'What you decided and why, in a few sentences. Posted to the ticket.' },
     questions,
-    workflow: {
-      type: 'object',
-      description: 'Required when outcome is done: the steps Workshop runs for this ticket, in order, one at a time.',
-      properties: {
-        rationale: { type: 'string', description: 'Why the workflow has this shape: what you added or left out, and why. A few sentences.' },
-        steps: {
-          type: 'array',
-          minItems: 1,
-          maxItems: MAX_STEPS,
-          description: `1 to ${MAX_STEPS} steps. At least one implement or build step. Workshop adds a closing code-review step when the last step isn't one.`,
-          items: {
-            type: 'object',
-            properties: {
-              agent: { type: 'string', enum: WORKFLOW_AGENTS, description: 'The agent that runs the step.' },
-              title: { type: 'string', maxLength: MAX_STEP_TITLE, description: 'The step in a few words.' },
-              instructions: {
-                type: 'string',
-                maxLength: MAX_STEP_INSTRUCTIONS,
-                description: "The step's brief: its objective, what it must leave behind (files, commits, a passing suite), where its work stops, and what to pay attention to. The agent sees the ticket, the branch and earlier steps' summaries, nothing of your reasoning.",
-              },
-            },
-            required: ['agent', 'title', 'instructions'],
-            additionalProperties: false,
+    blocked_by: { type: 'array', items: { type: 'integer', minimum: 1 }, description: 'Numbers of the open tickets that must be finished first (blocked only).' },
+    agents: {
+      type: 'array',
+      minItems: 1,
+      maxItems: MAX_BATCH,
+      description: `Run only: 1 to ${MAX_BATCH} agents to start, in order. Workshop runs them one at a time, each in a fresh session on the ticket's branch, then asks you again with their reports.`,
+      items: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', maxLength: MAX_NAME, description: 'A short name for the agent that says what it is for, e.g. "Schema migration author" or "Race condition hunter".' },
+          role: {
+            type: 'string',
+            maxLength: MAX_ROLE,
+            description: "The agent's system prompt, written by you for this ticket: who it is, what it is good at, how it should work and what it must not do. It knows nothing else about its job.",
           },
+          brief: {
+            type: 'string',
+            maxLength: MAX_BRIEF,
+            description: "Its task: the objective, what it must leave behind (commits, a file, a passing suite), where its work stops, and exactly what to report back, since its report is all you and later agents see of its work. It also gets the ticket, the branch and earlier agents' reports.",
+          },
+          writes: { type: 'boolean', description: 'true: its commits are pushed to the branch. false: it only reads, runs and reports, and anything it changes is discarded.' },
+          browser: { type: 'boolean', description: 'true when it needs a browser (Playwright with Chromium) to look at or test a web UI. The image is large, so leave it out otherwise.' },
         },
+        required: ['name', 'role', 'brief', 'writes'],
+        additionalProperties: false,
       },
-      required: ['steps'],
+    },
+    pull_request: {
+      type: 'object',
+      description: 'Finish only: the description of the pull request (or of the update, after requested changes).',
+      properties: {
+        summary: { type: 'string', description: 'What changed and why, how it was checked, and anything the reviewer should look at closely. Markdown.' },
+        tests: { type: 'string', description: 'Which suites ran and their result, as the agents reported them.' },
+      },
+      required: ['summary'],
       additionalProperties: false,
     },
   },
-  required: ['outcome', 'summary'],
+  required: ['action', 'summary'],
   additionalProperties: false,
+};
+
+/** An ad-hoc workflow agent's result: the work result, whose summary is its report to the Orchestrator. */
+const WORKER_SCHEMA = {
+  ...WORK_SCHEMA,
+  properties: {
+    ...WORK_SCHEMA.properties,
+    summary: { type: 'string', description: 'Your report, in Markdown: what you did or found, with the evidence, what you decided that later agents need to know, and anything left undone. The Orchestrator and later agents see only this and the branch.' },
+  },
 };
 
 /** A task run's result: the work result without media (tasks have no media store), and with nothing about tickets. */
@@ -330,7 +362,7 @@ const RAISE_BLOCKERS_SCHEMA = {
   },
 };
 
-const SCHEMAS: Partial<Record<AgentName, { properties: object }>> = { classifier: CLASSIFIER_SCHEMA, planner: PLANNER_SCHEMA, 'code-review': REVIEW_SCHEMA };
+const SCHEMAS: Partial<Record<AgentName, { properties: object }>> = { classifier: CLASSIFIER_SCHEMA, orchestrator: ORCHESTRATOR_SCHEMA, worker: WORKER_SCHEMA, 'code-review': REVIEW_SCHEMA };
 
 /**
  * With `noticed`, every agent but the Classifier may also report work outside its ticket. With `blockers`, the
@@ -340,7 +372,7 @@ export function schemaFor(agent: AgentName, opts: { noticed?: boolean; blockers?
   const schema = SCHEMAS[agent] ?? WORK_SCHEMA;
   let properties: Record<string, unknown> = schema.properties as Record<string, unknown>;
   if (agent !== 'classifier') properties = { ...properties, harness_problems: HARNESS_PROBLEMS_SCHEMA };
-  if (opts.noticed && agent !== 'classifier') properties = { ...properties, noticed: NOTICED_SCHEMA };
+  if (opts.noticed && agent !== 'classifier' && agent !== 'orchestrator') properties = { ...properties, noticed: NOTICED_SCHEMA };
   if (opts.blockers && agent === 'classifier') {
     properties = {
       ...properties,
@@ -396,7 +428,7 @@ export function parseResult(agent: AgentName, value: unknown, split: SplitRule =
   if (!value || typeof value !== 'object') return 'The agent returned no structured result.';
   const v = value as Record<string, unknown>;
   if (v.questions !== undefined && !isStringList(v.questions)) return 'questions must be a list of strings.';
-  const needsQuestions = v.decision === 'needs_info' || v.outcome === 'needs_info';
+  const needsQuestions = v.decision === 'needs_info' || v.outcome === 'needs_info' || v.action === 'needs_info';
   if (needsQuestions && !(v.questions as string[] | undefined)?.length) return 'needs_info requires at least one question.';
   if (agent === 'classifier') {
     if (v.raise_blockers !== undefined && !isTextList(v.raise_blockers)) return 'raise_blockers must be a list of { title, body }.';
@@ -431,6 +463,22 @@ export function parseResult(agent: AgentName, value: unknown, split: SplitRule =
     if (v.decision === 'accept' && !SIZES.includes(v.size as Size)) return 'size (xs–xl) is required to accept a ticket.';
     return v as unknown as ClassifierResult;
   }
+  if (agent === 'orchestrator') {
+    if (!['run', 'finish', 'needs_info', 'reject', 'blocked'].includes(v.action as string)) return 'action must be run, finish, needs_info, reject or blocked.';
+    if (typeof v.summary !== 'string' || !v.summary.trim()) return 'summary is required.';
+    if (v.harness_problems !== undefined && !isHarnessProblems(v.harness_problems)) return 'harness_problems must be a list of { kind, what, detail }.';
+    if (v.action === 'run') {
+      const agents = parseAgents(v.agents);
+      if (typeof agents === 'string') return agents;
+    }
+    if (v.action === 'finish') {
+      const pr = v.pull_request as Record<string, unknown> | undefined;
+      if (!pr || typeof pr !== 'object' || !isText(pr.summary)) return 'finish requires pull_request.summary: the description of the pull request.';
+      if (pr.tests !== undefined && typeof pr.tests !== 'string') return 'pull_request.tests must be text.';
+    }
+    if (v.action === 'blocked' && !(isNumberList(v.blocked_by) && (v.blocked_by as number[]).length)) return 'blocked requires blocked_by: the numbers of the open tickets to wait for.';
+    return v as unknown as OrchestratorResult;
+  }
   const blocking = BLOCKING_AGENTS.includes(agent);
   if (!['done', 'needs_info', 'failed', ...(blocking ? ['blocked'] : [])].includes(v.outcome as string)) {
     return blocking ? 'outcome must be done, needs_info, failed or blocked.' : 'outcome must be done, needs_info or failed.';
@@ -445,10 +493,6 @@ export function parseResult(agent: AgentName, value: unknown, split: SplitRule =
   if (v.blocked_by !== undefined && !isNumberList(v.blocked_by)) return 'blocked_by must be a list of ticket numbers.';
   if (v.outcome === 'blocked' && !(v.blocked_by as number[] | undefined)?.length && !(v.raise_blockers as Noticed[] | undefined)?.length) {
     return 'blocked requires blocked_by (open ticket numbers) or raise_blockers (new prerequisite tickets).';
-  }
-  if (agent === 'planner' && v.outcome === 'done') {
-    const planned = parseWorkflow(v.workflow);
-    if (typeof planned === 'string') return planned;
   }
   if (agent === 'code-review' && (v.outcome === 'done' || v.findings !== undefined) && !(Array.isArray(v.findings) && v.findings.every(isFinding))) {
     return 'findings must be a list of { severity, cause, title, detail, evidence, fix, consequence }, with severity severe, moderate or minor and cause design or implementation.';

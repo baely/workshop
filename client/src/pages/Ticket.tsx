@@ -5,10 +5,10 @@ import { useApi, useNow } from '../api.ts';
 import { Gallery, plainClick } from '../components/Gallery.tsx';
 import { Markdown } from '../components/Markdown.tsx';
 import { ErrorNote, Panel, Status } from '../components/ui.tsx';
-import { AGENT_LABEL, clock, duration, runStatus, SHAPE_TEXT, STAGE_TEXT } from '../format.ts';
+import { clock, duration, runAgent, runStatus, SHAPE_TEXT, STAGE_TEXT } from '../format.ts';
 import { PrioritisedForTag, TicketStatus } from './Tickets.tsx';
 
-const stageText = (r: RunView) => AGENT_LABEL[r.agent] + (r.mode === 'delta' ? ', requested changes' : '') + (r.attempt > 1 ? `, attempt ${r.attempt}` : '');
+const stageText = (r: RunView) => runAgent(r) + (r.mode === 'delta' ? ', requested changes' : '') + (r.attempt > 1 ? `, attempt ${r.attempt}` : '');
 
 /** Ticket refs, each linked to its page when Workshop tracks it. */
 function Refs({ refs }: { refs: TicketRefView[] }) {
@@ -48,36 +48,38 @@ function Thumbs({ items }: { items: MediaItem[] }) {
   );
 }
 
-/** The steps planned for a dynamic ticket, with where it has got to. */
+/** The agents the Orchestrator has created for a dynamic ticket, and what each reported. */
 function Workflow({ workflow: w, active }: { workflow: TicketWorkflow; active: boolean }) {
-  const sentBack = w.history.filter((h) => h.sentBackTo !== undefined).length;
+  const reports = new Map(w.reports.map((r) => [r.agent, r]));
   return (
     <Panel title="Workflow">
       <div className="panel-body stack" style={{ gap: 8 }}>
         <p className="small muted">
-          {w.plannedBy ? <Link to={`/runs/${w.plannedBy}`}>Planned by the Planner</Link> : 'A small ticket, so Workshop skipped planning'}
-          {w.rationale ? `: ${w.rationale}` : '.'}
-          {sentBack > 0 && ` A review sent it back ${sentBack === 1 ? 'once' : `${sentBack} times`}.`}
+          The Orchestrator creates these agents for this ticket as it goes.
+          {w.note ? ` Its latest note: ${w.note}` : ''}
         </p>
         <ol className="list">
-          {w.steps.map((s, i) => {
+          {w.agents.map((a, i) => {
             const done = i < w.cursor;
             const current = active && i === w.cursor;
+            const report = reports.get(i);
             return (
               <li key={i} className="stack" style={{ gap: 2 }}>
                 <div className="spread">
                   <span>
-                    {i + 1}. <strong>{AGENT_LABEL[s.agent]}</strong>: {s.title}
+                    {i + 1}. <strong>{a.name}</strong> <span className="muted">({a.writes ? 'writes' : 'read-only'})</span>
                   </span>
                   <Status tone={done ? 'ok' : current ? 'running' : 'idle'}>{done ? 'Done' : current ? 'Next' : 'Waiting'}</Status>
                 </div>
-                <span className="small muted clamp" title={s.instructions}>
-                  {s.instructions}
+                <span className="small muted clamp" title={a.brief}>
+                  {a.brief}
                 </span>
+                {report && <Link className="small" to={`/runs/${report.runId}`}>Open its run and report</Link>}
               </li>
             );
           })}
         </ol>
+        {active && w.cursor >= w.agents.length && <p className="small muted">Every agent has reported. The Orchestrator decides what happens next.</p>}
       </div>
     </Panel>
   );
@@ -128,7 +130,7 @@ export function Ticket() {
           </p>
         )}
       </div>
-      {t.workflow && <Workflow workflow={t.workflow} active={t.stage === 'workflow'} />}
+      {t.workflow && t.workflow.agents.length > 0 && <Workflow workflow={t.workflow} active={t.stage === 'workflow'} />}
       <Panel title="Lifecycle">
         {runs.length || loose.length ? (
           <ol className="list lifecycle">

@@ -5,7 +5,7 @@ import { claudeBrief } from '../access.ts';
 import { api, useApi, useNow } from '../api.ts';
 import { Markdown } from '../components/Markdown.tsx';
 import { ErrorNote, Panel, Progress, Status } from '../components/ui.tsx';
-import { AGENT_LABEL, clock, duration, money, runStatus, tokens } from '../format.ts';
+import { AGENT_LABEL, clock, duration, money, runStatus, tokens, runAgent } from '../format.ts';
 import { LiveStream } from '../live.ts';
 import { addEntry, emptyTranscript, type Item, type Transcript } from '../transcript.ts';
 import { diffText } from './TicketTotals.tsx';
@@ -225,7 +225,7 @@ export function RunView() {
           ) : (
             <>
               <h1>
-                {AGENT_LABEL[run.agent]} on {run.ticket}
+                {runAgent(run)} on {run.ticket}
               </h1>
               <a href={run.ticketUrl ?? undefined} target="_blank" rel="noreferrer">
                 {run.ticketTitle}

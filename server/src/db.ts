@@ -517,11 +517,14 @@ export const MIGRATIONS = [
     SELECT 'build', model, effort, billing, max_turns, timeout_min FROM agent_classes WHERE name = 'implement';
   `,
   `
-  -- Dynamic workflows: the steps planned for a ticket in the dynamic pipeline shape, and how far it has got.
-  ALTER TABLE tickets ADD COLUMN workflow TEXT; -- JSON TicketWorkflow; null until planned, and in the other shapes
-  -- The Planner starts with Design's model, effort and billing, and its own limits. Existing rows are untouched.
+  -- Dynamic workflows: the agents an Orchestrator starts for a ticket in the dynamic pipeline shape, and their reports.
+  ALTER TABLE tickets ADD COLUMN workflow TEXT; -- JSON TicketWorkflow; null until the Orchestrator has run, and in the other shapes
+  ALTER TABLE runs ADD COLUMN role TEXT;        -- a workflow agent's run: the name the Orchestrator gave it
+  -- The Orchestrator starts with Design's model, effort and billing, and the agents it creates with Implementation's. Existing rows are untouched.
   INSERT OR IGNORE INTO agent_classes (name, model, effort, billing, max_turns, timeout_min)
-    SELECT 'planner', model, effort, billing, 80, 30 FROM agent_classes WHERE name = 'design';
+    SELECT 'orchestrator', model, effort, billing, 100, 45 FROM agent_classes WHERE name = 'design';
+  INSERT OR IGNORE INTO agent_classes (name, model, effort, billing, max_turns, timeout_min)
+    SELECT 'worker', model, effort, billing, max_turns, timeout_min FROM agent_classes WHERE name = 'implement';
   `,
 ];
 
