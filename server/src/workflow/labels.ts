@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
-import type { AgentName, DesignAdversary, AgentSize, PipelineShape, Size, Stage, TicketStatePatch } from '../api-types.ts';
+import type { AgentName, DesignAdversary, AgentSize, PipelineShape, Size, Stage, TicketStatePatch, TicketWorkflow } from '../api-types.ts';
 import type { LabelDef } from '../providers/types.ts';
 
 export const SIZES: Size[] = ['xs', 's', 'm', 'l', 'xl'];
-export const STAGES: Stage[] = ['design', 'design-review', 'implement', 'build', 'code-review', 'pr-review', 'merge', 'reclassify', 'reconcile'];
+export const STAGES: Stage[] = ['plan', 'workflow', 'design', 'design-review', 'implement', 'build', 'code-review', 'pr-review', 'merge', 'reclassify', 'reconcile'];
 
 export const CAPABILITIES = ['browser'] as const;
 export type Capability = (typeof CAPABILITIES)[number];
@@ -27,6 +27,8 @@ export const label = {
 };
 
 const STAGE_TEXT: Record<Stage, string> = {
+  plan: 'workflow planning next',
+  workflow: 'working through its workflow',
   design: 'design next',
   'design-review': 'design review next',
   implement: 'implementation next',
@@ -78,13 +80,18 @@ export function parseLabels(labels: string[]): TicketState {
 export type Step = { kind: 'agent'; agent: AgentName; mode: 'normal' | 'delta' } | { kind: 'merge' };
 
 /** The state machine: what Workshop does next for a ticket, or null while it waits on you (or is done). */
-export function nextStep(state: TicketState, open: boolean): Step | null {
+export function nextStep(state: TicketState, open: boolean, workflowAgent: AgentName | null = null): Step | null {
   if (!open || state.needsInfo || state.skip || state.failed) return null;
   switch (state.stage) {
     case null:
       return { kind: 'agent', agent: 'classifier', mode: 'normal' };
     case 'reclassify':
       return { kind: 'agent', agent: 'classifier', mode: 'delta' };
+    case 'plan':
+      return { kind: 'agent', agent: 'planner', mode: 'normal' };
+    case 'workflow':
+      // The stored workflow names the agent of its current step; with none (or a finished one), it is planned first.
+      return { kind: 'agent', agent: workflowAgent ?? 'planner', mode: 'normal' };
     case 'design':
     case 'design-review':
     case 'implement':
@@ -102,6 +109,7 @@ export function nextStep(state: TicketState, open: boolean): Step | null {
 
 const AGENT_TEXT: Record<AgentName, string> = {
   classifier: 'Classify',
+  planner: 'Plan the workflow',
   design: 'Design',
   'design-review': 'Design review',
   implement: 'Implement',
@@ -114,16 +122,23 @@ const AGENT_TEXT: Record<AgentName, string> = {
 /** The agents whose runs publish, and the stage each one works in. */
 export const STAGE_OF_AGENT: Partial<Record<AgentName, Stage>> = { design: 'design', 'design-review': 'design-review', implement: 'implement', build: 'build', merge: 'merge' };
 
-export function describeStep(step: Step | null, stage: Stage | null = null): string | null {
+export function describeStep(step: Step | null, stage: Stage | null = null, workflow: TicketWorkflow | null = null): string | null {
   if (!step) return null;
   if (step.kind === 'merge') return 'Merge';
   if (stage === 'reconcile') return 'Reconcile pushed work';
+  // A workflow step says where it is in the plan.
+  const at = stage === 'workflow' && workflow?.steps[workflow.cursor];
+  if (at && at.agent === step.agent) return `${AGENT_TEXT[step.agent]}: ${at.title} (step ${workflow.cursor + 1} of ${workflow.steps.length})`;
   return step.mode === 'delta' ? 'Re-classify requested changes' : AGENT_TEXT[step.agent];
 }
 
-/** XS/S skip design; M, L and XL get a design (the Design adversary's review depends on the repository's setting). The build shape goes straight to Build. */
-export function stageAfterClassify(size: Size, shape: PipelineShape = 'staged'): 'implement' | 'design' | 'build' {
+/**
+ * XS/S skip design; M, L and XL get a design (the Design adversary's review depends on the repository's setting). The build
+ * shape goes straight to Build. The dynamic shape plans a workflow for M and larger; XS and S get Workshop's default one.
+ */
+export function stageAfterClassify(size: Size, shape: PipelineShape = 'staged'): 'implement' | 'design' | 'build' | 'plan' | 'workflow' {
   if (shape === 'build') return 'build';
+  if (shape === 'dynamic') return size === 'xs' || size === 's' ? 'workflow' : 'plan';
   return size === 'xs' || size === 's' ? 'implement' : 'design';
 }
 

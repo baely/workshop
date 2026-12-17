@@ -43,6 +43,7 @@ import {
   sourceFor,
   splitDepth,
   vcsFor,
+  workflowOf,
   type Carry,
   type Raised,
   type RepoRow,
@@ -51,6 +52,7 @@ import {
 import { imageFor, label, moveTo, parseLabels, REPO_IMAGE_DIR, repoImageTag } from '../workflow/labels.ts';
 import { MAX_TICKET, replaceImageLinks, screenshotsLine } from '../workflow/media.ts';
 import type { Budget } from '../workflow/prompts.ts';
+import { currentStep } from '../workflow/plan.ts';
 import { AGENT_INFO, capabilitiesOf, continueText, ENVIRONMENT_LABEL, environmentText, INDEX_BODY, INDEX_PATH, protocolText, publishes, taskPrompt, taskProtocolText, taskRunPrompt } from '../workflow/prompts.ts';
 import { BLOCKING_AGENTS, isLarge, MAX_HARNESS_PROBLEMS, MAX_NOTICED, MAX_SPLIT_DEPTH, parseResult, schemaFor, taskSchemaFor, type AgentResult, type ClassifierResult, type FollowUps, type Handoff, type Noticed, type Part, type Rescue, type SplitRule, type WorkResult } from '../workflow/schemas.ts';
 import { BATCH_DIR, MAX_BATCH_BYTES, readBatch } from '../workflow/batch.ts';
@@ -395,8 +397,10 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
       media: stored.map((m) => ({ name: m.name, source: m.source, runId: m.run_id, caption: m.caption })),
       outside: t.kind === 'pr',
       rescue: r.agent === 'merge' && parseLabels(labels).stage === 'reconcile' && rescue ? { branch: rescue.branch, agent: rescue.agent, summary: rescue.result.summary } : undefined,
-      rework: reworkOf(t) ?? undefined,
+      // A review in the middle of a workflow keeps the round's count but leaves nothing to fix.
+      rework: reworkOf(t)?.findings.length ? reworkOf(t)! : undefined,
       reworkOn: ctx.repo.rework_on,
+      workflow: stepWorkflow(t, r.agent) ?? undefined,
       split: r.agent === 'classifier' ? splitRule(t, r.mode) : undefined,
     });
     Object.assign(files, mediaFiles(t.id));
@@ -404,6 +408,12 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
   // An agent that isn't Claude Code (Codex) runs through its provider's own command, on the same files.
   const own = modelsOf(model).step?.('run');
   return own ? { ...own, env: { ...env, ...own.env }, files } : { cmd: ['run'], env, files };
+}
+
+/** The ticket's workflow when `agent` is its current step: the ticket is in the workflow stage and the step is that agent's. */
+function stepWorkflow(t: TicketRow, agent: AgentName) {
+  const w = workflowOf(t);
+  return parseLabels(labelsOf(t)).stage === 'workflow' && currentStep(w)?.agent === agent ? w : null;
 }
 
 async function publishSpec(ctx: Ctx) {
@@ -769,7 +779,8 @@ async function openOrUpdatePr(ctx: Ctx, t: TicketRow, handoff: Handoff, reviewNo
     await vcs.commentOnPullRequest(repo, number, flagged ? `${head}${notes}\n\n${work}` : `${head}\n\n${work}${notes}`);
   } else {
     const size = parseLabels(labelsOf(t)).size;
-    const design = shapeOf(t) === 'staged' && (size === 'm' || size === 'l' || size === 'xl') ? `\n\n**Design:** [\`${docPathOf(t)}\`](${vcs.fileUrl(repo, branch, docPathOf(t))})` : '';
+    const designed = shapeOf(t) === 'dynamic' ? Boolean(workflowOf(t)?.steps.some((s) => s.agent === 'design')) : shapeOf(t) === 'staged' && (size === 'm' || size === 'l' || size === 'xl');
+    const design = designed ? `\n\n**Design:** [\`${docPathOf(t)}\`](${vcs.fileUrl(repo, branch, docPathOf(t))})` : '';
     const work = `${result.summary}${tests}${screenshots}${design}`;
     const described = flagged && reviewNotes ? `${reviewNotes}\n\n${work}` : `${work}${notes}`;
     const body = `${described}\n\nCloses #${t.number}\n\n---\n_Opened by Workshop. Approve to merge it, or request changes and Workshop will work on them._`;
@@ -977,6 +988,8 @@ async function publishRun(ctx: Ctx) {
         reworkOn: ctx.repo.rework_on,
         designAdversary: ctx.repo.design_adversary,
         raiseTickets: Boolean(ctx.repo.raise_tickets),
+        workflow: workflowOf(t),
+        runId: r.id,
       },
       result,
     );
@@ -1154,6 +1167,8 @@ async function publishRun(ctx: Ctx) {
   // partial failure sends the ticket back again (planReview doesn't count a rework with no new handoff), and
   // an exhausted one opens the pull request rather than sending it back.
   if (plan.rework) run('UPDATE tickets SET rework = ? WHERE id = ?', JSON.stringify(plan.rework), t.id);
+  // The workflow's new plan or cursor, written before the labels like the rework: a retry writes the same frozen value.
+  if (plan.workflow !== undefined) run('UPDATE tickets SET workflow = ? WHERE id = ?', plan.workflow && JSON.stringify(plan.workflow), t.id);
   // Raised once the work is pushed to the default branch, when the commit they name exists. A newer review replaces them.
   if (plan.followUps !== undefined) {
     const followUps: FollowUps | null = plan.followUps?.length ? { runId: r.id, findings: plan.followUps } : null;

@@ -1592,6 +1592,59 @@ describe('runner', () => {
       expect(ticketLabels()).toContain(label.stage('pr-review'));
     });
 
+    it('runs a dynamic ticket through the Planner and each step of its workflow, with a review sending it back to an earlier step', async () => {
+      const workflow = () => JSON.parse(one<{ workflow: string }>('SELECT workflow FROM tickets WHERE id = 1')!.workflow) as { cursor: number; steps: { agent: string }[]; history: object[] };
+      run("UPDATE tickets SET labels = '[]', workflow = NULL WHERE id = 1");
+      run("UPDATE repos SET pipeline_shape = 'dynamic'");
+      await classify({ decision: 'accept', size: 'm', reason: 'Touches the theme system.' });
+      expect(ticketLabels()).toEqual(expect.arrayContaining([label.size('m'), label.stage('plan')]));
+      expect(shape()).toBe('dynamic');
+
+      const planner = new FakeEnv({
+        prepare: ['ok'],
+        run: [result({ outcome: 'done', summary: 'Design, then build.', workflow: { rationale: 'The palette is a real choice.', steps: [
+          { agent: 'design', title: 'Choose the palette', instructions: 'Decide how themes are stored.' },
+          { agent: 'implement', title: 'Add the theme', instructions: 'Implement the design.' },
+        ] } })],
+      });
+      fake.env = planner;
+      expect((await settle(go('planner'))).status).toBe('succeeded');
+      expect(planner.spec('publish')).toBeUndefined(); // the Planner commits nothing
+      expect(prompt(planner)).toContain('Plan the workflow for this ticket');
+      expect(ticketLabels()).toContain(label.stage('workflow'));
+      expect(workflow().steps.map((s) => s.agent)).toEqual(['design', 'implement', 'code-review']);
+      expect(fake.tickets.comment).toHaveBeenCalledWith(expect.anything(), 3, expect.stringContaining('1. **Design**: Choose the palette'));
+      // The queue reads the next agent from the stored workflow.
+      expect(ticketView(getTicket(1)!, getRepo(1)!).next).toBe('Design: Choose the palette (step 1 of 3)');
+
+      const design = await work('design', 'Themes live in CSS variables.');
+      expect(prompt(design)).toContain('This is step 1 of 3 in the workflow above: Choose the palette.');
+      expect(ticketLabels()).toContain(label.stage('workflow'));
+      expect(workflow().cursor).toBe(1);
+
+      const build = await work('implement', 'Added the dark theme.');
+      expect(prompt(build)).toContain('Its summary: Themes live in CSS variables.');
+      expect(workflow().cursor).toBe(2);
+
+      // A severe implementation finding goes back to the implement step, not to a stage label.
+      await review([severe()]);
+      expect(ticketLabels()).toContain(label.stage('workflow'));
+      expect(workflow().cursor).toBe(1);
+      expect(fake.vcs.openPullRequest).not.toHaveBeenCalled();
+
+      const fix = await work('implement', 'Added the dark theme, guarded.', { before: 'bbb', after: 'ccc', ahead: 2 });
+      expect(prompt(fix)).toContain('## Code review findings to fix');
+      expect(workflow().cursor).toBe(2);
+
+      await review([]);
+      const body = fake.vcs.openPullRequest.mock.calls[0][1].body as string;
+      expect(body).toContain('Added the dark theme, guarded.');
+      expect(body).toContain('**Design:**');
+      expect(ticketLabels()).toContain(label.stage('pr-review'));
+      expect(workflow().cursor).toBe(3);
+      expect(workflow().history).toHaveLength(5);
+    });
+
     it('finishes a staged ticket on staged when the repository flips to build mid-pipeline', async () => {
       run("UPDATE tickets SET pipeline_shape = 'staged', labels = ? WHERE id = 1", JSON.stringify([label.size('m'), label.stage('implement')]));
       run("UPDATE repos SET pipeline_shape = 'build'");

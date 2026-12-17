@@ -1,7 +1,9 @@
-import type { AgentName, DesignAdversary, PipelineShape, ReworkOn, Size } from '../api-types.ts';
+import type { AgentName, DesignAdversary, PipelineShape, ReworkOn, Size, TicketWorkflow } from '../api-types.ts';
 import { joinRefs } from '../scheduler/gates.ts';
 import { addNeeds, applyEdits, label, labelDiff, moveTo, parseLabels, setSize, stageAfterClassify, stageAfterDesign, STAGE_OF_AGENT, type TicketState } from './labels.ts';
-import type { AgentResult, ClassifierResult, Finding, Noticed, Part, Rescue, ReviewResult, Rework, WorkResult } from './schemas.ts';
+import { currentStep, defaultWorkflow, isBuilder, moveCursor, parseWorkflow, sendBackStep, startWorkflow, stepRef } from './plan.ts';
+import { AGENT_INFO } from './prompts.ts';
+import type { AgentResult, ClassifierResult, Finding, Noticed, Part, PlannerResult, Rescue, ReviewResult, Rework, WorkResult } from './schemas.ts';
 
 /** Everything Workshop should do after a successful agent run. Pure, so every transition is unit-tested. */
 export interface Plan {
@@ -45,6 +47,8 @@ export interface Plan {
   reviewNotes?: string;
   /** Put `reviewNotes` first: problems the rework should have fixed remain. */
   flagged?: boolean;
+  /** Write the ticket's workflow (the dynamic shape): a new one, or the same one with its cursor moved. Null clears it. */
+  workflow?: TicketWorkflow | null;
   /** Write the code review findings to open as tickets once the work is pushed to the default branch; null clears them. */
   followUps?: Finding[] | null;
 }
@@ -78,9 +82,13 @@ export interface PlanContext {
   designAdversary?: DesignAdversary;
   /** The ticket's pipeline shape; the repository's, for a Classifier run on a new ticket. */
   shape: PipelineShape;
+  /** The ticket's stored workflow, if it has one. It applies while the ticket is in the workflow stage. */
+  workflow?: TicketWorkflow | null;
+  /** This run's id, recorded in the workflow's history. */
+  runId?: string;
 }
 
-const NEXT_TEXT = { implement: 'implementation', build: 'build', design: 'design', 'design-review': 'design review' } as const;
+const NEXT_TEXT = { implement: 'implementation', build: 'build', design: 'design', 'design-review': 'design review', plan: 'the Planner plans a workflow for it', workflow: 'its workflow (Build, then the code review)' } as const;
 
 /** Backstop on automatic send-backs per review round, in case every review finds a new problem. */
 export const MAX_REWORKS = 3;
@@ -175,10 +183,13 @@ export function planTransition(ctx: PlanContext, result: AgentResult): Plan {
   if (ctx.agent === 'classifier') return planClassifier(ctx, result as ClassifierResult);
   const r = result as WorkResult;
   if (r.outcome === 'failed') return { add: [], remove: [], failure: r.summary };
-  // Keep partial work on the branch so you can see it while answering. The Code reviewer has nothing to keep.
-  if (r.outcome === 'needs_info') return { add: [label.needsInfo], remove: [], publish: ctx.agent !== 'code-review', comment: questionsComment(ctx, r.questions) };
+  // Keep partial work on the branch so you can see it while answering. The Code reviewer and the Planner have nothing to keep.
+  if (r.outcome === 'needs_info') return { add: [label.needsInfo], remove: [], publish: ctx.agent !== 'code-review' && ctx.agent !== 'planner', comment: questionsComment(ctx, r.questions) };
   // Partial work is kept, as with needs_info; the stage runs again once the prerequisites close.
   if (r.outcome === 'blocked') return { ...planWait(ctx.agent, r.blocked_by ?? [], r.raise_blockers ?? [], r.summary), publish: true };
+
+  if (ctx.agent === 'planner') return planPlanner(ctx, r as PlannerResult);
+  if (inWorkflow(ctx)) return planWorkflowStep(ctx, r);
 
   const doc = `[\`${ctx.docPath}\`](${ctx.docUrl})`;
   switch (ctx.agent) {
@@ -207,18 +218,23 @@ export function planTransition(ctx: PlanContext, result: AgentResult): Plan {
  * one (or MAX_REWORKS); everything else goes into the pull request, or, when pushing to the default branch, into
  * the comment, with the qualifying ones kept to open as follow-up tickets.
  */
-function planReview(ctx: PlanContext, r: ReviewResult): Plan {
+/** What a code review found, judged against the repository's threshold and the reworks already used this round. */
+function judgeReview(ctx: PlanContext, r: ReviewResult) {
   const on = ctx.reworkOn ?? 'severe';
   const findings = effectiveFindings(r.findings ?? []);
-  const review = { ...r, findings };
-  const target = stageForRework(ctx.state.size, findings, on, ctx.shape);
   // A send-back whose publish failed (say, GitHub errored after the rework was stored) left no new handoff: don't count it.
   const pending = ctx.rework?.handoffRunId !== undefined && ctx.rework.handoffRunId === ctx.handoffRunId;
   const count = (ctx.rework?.count ?? 0) - (pending ? 1 : 0);
   const qualifying = findings.filter((f) => qualifies(f, on));
   // A new problem gets another rework; one the last rework didn't fix needs you.
   const unfixed = count > 0 && qualifying.some((f) => f.repeat);
-  if (target && !unfixed && count < MAX_REWORKS) {
+  return { on, findings, review: { ...r, findings }, qualifying, count, sendBack: qualifying.length > 0 && !unfixed && count < MAX_REWORKS };
+}
+
+function planReview(ctx: PlanContext, r: ReviewResult): Plan {
+  const { on, findings, review, qualifying, count, sendBack } = judgeReview(ctx, r);
+  const target = stageForRework(ctx.state.size, findings, on, ctx.shape);
+  if (target && sendBack) {
     const where = NEXT_TEXT[target];
     return {
       ...moveTo(ctx.labels, target),
@@ -232,7 +248,14 @@ function planReview(ctx: PlanContext, r: ReviewResult): Plan {
       ].filter(Boolean).join('\n\n'),
     };
   }
-  const exhausted = target !== null;
+  return finishReview(ctx, review, qualifying, on);
+}
+
+/** The review didn't send the ticket back: open the pull request, or push to the default branch, with what it found. */
+function finishReview(ctx: PlanContext, review: ReviewResult, qualifying: Finding[], on: ReworkOn): Plan {
+  const findings = review.findings ?? [];
+  // Qualifying findings that didn't send it back mean the reworks ran out or one failed.
+  const exhausted = qualifying.length > 0;
   if (ctx.pushToDefault && !ctx.hasPr) {
     const move = moveTo(ctx.labels, 'merge');
     // Nothing else stops a push, so severe problems that remain wait for you. Anything less is pushed and followed up.
@@ -273,7 +296,9 @@ function planReview(ctx: PlanContext, r: ReviewResult): Plan {
 function planReconcile(ctx: PlanContext, r: WorkResult): Plan {
   const rescue = ctx.rescue;
   if (!rescue) return { add: [], remove: [], failure: 'Nothing to reconcile: Workshop has no saved work for this ticket. Move it to another stage.' };
-  const asBefore = applyEdits(ctx.labels, moveTo(ctx.labels, STAGE_OF_AGENT[rescue.agent]!));
+  // A workflow step's work goes back to the workflow, whose cursor still points at that step.
+  const stage = currentStep(ctx.workflow)?.agent === rescue.agent ? 'workflow' : STAGE_OF_AGENT[rescue.agent]!;
+  const asBefore = applyEdits(ctx.labels, moveTo(ctx.labels, stage));
   const inner = planTransition({ ...ctx, agent: rescue.agent, mode: rescue.mode, labels: asBefore, state: parseLabels(asBefore), rescue: undefined }, rescue.result);
   const merged = `The Merge agent merged the saved work from \`${rescue.branch}\` into this branch:\n\n${r.summary}`;
   return {
@@ -322,6 +347,8 @@ function planClassifier(ctx: PlanContext, r: ClassifierResult): Plan {
   const next = stageAfterClassify(size, ctx.shape);
   const what = ctx.mode === 'delta' ? 'the requested changes' : 'this ticket';
   return {
+    // A dynamic ticket starts a new workflow: Workshop's default for a small change, otherwise the Planner's, once it has run.
+    ...(ctx.shape === 'dynamic' ? { workflow: next === 'workflow' ? defaultWorkflow() : null } : {}),
     ...combine(setSize(ctx.labels, size), moveTo(ctx.labels, next), addNeeds(ctx.labels, r.capabilities ?? []), { add: [], remove: ctx.labels.filter((l) => l === label.tooBig) }),
     createBranch: ctx.mode === 'normal',
     shape: ctx.shape,
@@ -330,4 +357,92 @@ function planClassifier(ctx: PlanContext, r: ClassifierResult): Plan {
     ...(r.ui !== undefined ? { ui: r.ui === true } : {}),
     comment: `Workshop sized ${what} **${size.toUpperCase()}**: ${r.reason}${r.one_change?.trim() ? `\n\nKept as one ticket: ${r.one_change.trim()}` : ''}\n\n${r.capabilities?.includes('browser') ? '\n\nImplementation will run with a browser (Playwright) to test it.' : ''}\n\nNext: ${NEXT_TEXT[next]}.`,
   };
+}
+
+/** Whether this run is the current step of the ticket's workflow. A ticket moved to another stage by hand follows that stage instead. */
+const inWorkflow = (ctx: PlanContext) => ctx.state.stage === 'workflow' && currentStep(ctx.workflow)?.agent === ctx.agent;
+
+const stepName = (w: TicketWorkflow, index: number) => `${stepRef(w, index)}, ${w.steps[index].title} (${AGENT_INFO[w.steps[index].agent].label})`;
+
+/** The steps as a numbered Markdown list, for the ticket. */
+export function formatWorkflow(w: Pick<TicketWorkflow, 'steps'>): string {
+  return w.steps.map((s, i) => `${i + 1}. **${AGENT_INFO[s.agent].label}**: ${s.title}`).join('\n');
+}
+
+/** The Planner returned a workflow: store it and start on its first step. */
+function planPlanner(ctx: PlanContext, r: PlannerResult): Plan {
+  const planned = parseWorkflow(r.workflow);
+  if (typeof planned === 'string') return { add: [], remove: [], failure: planned };
+  const workflow = startWorkflow(planned, ctx.runId ?? null);
+  return {
+    ...moveTo(ctx.labels, 'workflow'),
+    workflow,
+    comment: [
+      `Workshop planned this ticket's workflow:`,
+      formatWorkflow(workflow),
+      cut((planned.rationale || r.summary).trim(), MAX_SUMMARY),
+      `Next: ${stepName(workflow, 0)}. To change the plan, say how in a comment and move the ticket to \`${label.stage('plan')}\`.`,
+    ].filter(Boolean).join('\n\n'),
+  };
+}
+
+/**
+ * A step of the ticket's workflow finished. Work steps push and move on. A review step sends the ticket back to an
+ * earlier step while reworks are left, moves on when it isn't the last, and otherwise ends the workflow as the
+ * Code reviewer ends any ticket: with the pull request, or the push to the default branch.
+ */
+function planWorkflowStep(ctx: PlanContext, r: WorkResult): Plan {
+  const w = ctx.workflow!;
+  const at = w.cursor;
+  const step = w.steps[at];
+  const done = { runId: ctx.runId ?? '', summary: r.summary };
+  const last = at === w.steps.length - 1;
+  if (step.agent !== 'code-review') {
+    const next = moveCursor(w, at + 1, done);
+    const doc = step.agent === 'design' || step.agent === 'design-review' ? `\n\nDesign: [\`${ctx.docPath}\`](${ctx.docUrl})` : '';
+    // The last step is always a review, but a workflow edited by hand may not end in one: review it as a plain ticket.
+    const move = last ? moveTo(ctx.labels, 'code-review') : { add: [], remove: [] };
+    return {
+      ...move,
+      publish: true,
+      ...(isBuilder(step.agent) ? { handOff: true } : {}),
+      workflow: next,
+      comment: `Finished ${stepName(w, at)}.${doc}\n\n${cut(r.summary.trim(), MAX_SUMMARY)}\n\nNext: ${last ? 'code review' : stepName(w, at + 1)}.`,
+    };
+  }
+  const { on, review, qualifying, count, sendBack } = judgeReview(ctx, r as ReviewResult);
+  const target = sendBack ? sendBackStep(w, at, qualifying) : null;
+  if (target !== null) {
+    return {
+      add: [],
+      remove: [],
+      rework: { count: count + 1, findings: qualifying, handoffRunId: ctx.handoffRunId },
+      followUps: null,
+      workflow: moveCursor(w, target, { ...done, sentBackTo: target }),
+      comment: [
+        `The review in ${stepName(w, at)} found ${problems(qualifying.length, on)}, so Workshop sends this ticket back to ${stepName(w, target)} (rework ${count + 1} of ${MAX_REWORKS}):`,
+        formatFindings(qualifying),
+        cut(r.summary.trim(), MAX_SUMMARY),
+        `Next: ${stepName(w, target)}.`,
+      ].filter(Boolean).join('\n\n'),
+    };
+  }
+  if (!last) {
+    const findings = review.findings ?? [];
+    return {
+      add: [],
+      remove: [],
+      // The count carries on through the round, but the next steps have nothing of this review's to fix.
+      ...(ctx.rework ? { rework: { ...ctx.rework, count, findings: [] } } : {}),
+      workflow: moveCursor(w, at + 1, done),
+      comment: [
+        `Finished ${stepName(w, at)}.`,
+        qualifying.length ? exhaustedText(on) : '',
+        cut(r.summary.trim(), MAX_SUMMARY),
+        findings.length ? formatFindings(findings) : 'No problems found.',
+        `Next: ${stepName(w, at + 1)}.`,
+      ].filter(Boolean).join('\n\n'),
+    };
+  }
+  return { ...finishReview(ctx, review, qualifying, on), workflow: moveCursor(w, w.steps.length, done) };
 }

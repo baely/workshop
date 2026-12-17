@@ -330,7 +330,7 @@ export function usageHistory(range: UsageRange, timeZone: string, now = Date.now
 }
 
 /** The order `byStage` lists stages in: the pipeline's. */
-const STAGE_ORDER: (Stage | 'new')[] = ['new', 'reclassify', 'design', 'design-review', 'implement', 'build', 'code-review', 'merge', 'reconcile'];
+const STAGE_ORDER: (Stage | 'new')[] = ['new', 'reclassify', 'plan', 'workflow', 'design', 'design-review', 'implement', 'build', 'code-review', 'merge', 'reconcile'];
 
 /**
  * Open tickets, what they should cost and when they finish. Each is costed at what finished tickets of its size spent

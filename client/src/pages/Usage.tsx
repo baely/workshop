@@ -478,7 +478,7 @@ function SubscriptionUsage({ allowance, now }: { allowance: AllowanceHistory[]; 
   );
 }
 
-const SHAPE_NAMES = { staged: 'Staged', build: 'Build' };
+const SHAPE_NAMES: Record<ShapeStats['shape'], string> = { staged: 'Staged', build: 'Build', dynamic: 'Dynamic' };
 
 const Unavailable = () => <span className="muted">Not enough data</span>;
 

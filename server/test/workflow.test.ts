@@ -4,7 +4,8 @@ import { parseResult, schemaFor, taskSchemaFor, type ClassifierResult, type Find
 import { effectiveFindings, followUpBody, MAX_FINDINGS_SHOWN, MAX_REWORKS, planTransition, reviewSection, stageForRework, type PlanContext } from '../src/workflow/transitions.ts';
 import { budgetText, capabilitiesOf, continueText, DEFAULT_PROMPTS, environmentText, INDEX_PATH, MAX_TASK_HISTORY, protocolText, SEARCH_INDEX, taskPrompt, taskProtocolText, taskRunPrompt, type TaskHistoryItem, type TaskRunContext } from '../src/workflow/prompts.ts';
 import { limitWaitMs, nextWriteAt, PER_HOUR, PER_MINUTE, planBatch } from '../src/workflow/batch.ts';
-import type { BatchTicket } from '../src/api-types.ts';
+import type { BatchTicket, TicketWorkflow } from '../src/api-types.ts';
+import { CLOSING_REVIEW, defaultWorkflow, MAX_STEPS, parseWorkflow, sendBackStep, startWorkflow } from '../src/workflow/plan.ts';
 import { isDuplicate, keywords, similarity } from '../src/workflow/similar.ts';
 import { taskBranch, taskDocPath, taskTitle } from '../src/tasks.ts';
 import { stepPriority } from '../src/scheduler/gates.ts';
@@ -1500,5 +1501,197 @@ describe('continuing after a limit', () => {
     expect(text).toContain('Reached the 50-turn limit.');
     expect(text).toContain('continuation 1 of 2');
     expect(text).toContain(budgetText(budget));
+  });
+});
+
+describe('dynamic workflows', () => {
+  const steps = [
+    { agent: 'design', title: 'Design the cache', instructions: 'Choose the invalidation scheme.' },
+    { agent: 'implement', title: 'Add the cache', instructions: 'Build it behind the flag.' },
+    { agent: 'code-review', title: 'Check invalidation', instructions: 'Look for stale reads.' },
+    { agent: 'build', title: 'Wire the UI', instructions: 'Show cached state.' },
+  ] as const;
+  const planned = () => parseWorkflow({ rationale: 'Risky invalidation.', steps }) as Exclude<ReturnType<typeof parseWorkflow>, string>;
+  const flow = (cursor = 0): TicketWorkflow => ({ ...startWorkflow(planned(), 'plan-run'), cursor });
+  const at = (cursor: number, over: Partial<PlanContext> = {}) => {
+    const w = flow(cursor);
+    const labels = [label.size('m'), label.stage('workflow')];
+    return ctx({ agent: w.steps[cursor].agent, labels, shape: 'dynamic', workflow: w, runId: 'run-1', ...over });
+  };
+  const finding = (over: Partial<Finding> = {}): Finding => ({ severity: 'severe', cause: 'implementation', title: 'Stale read', detail: 'd', evidence: 'e', fix: 'f', consequence: 'Old data is shown after a write.', ...over });
+
+  describe('parseWorkflow', () => {
+    it('adds the closing code review when the plan leaves it out, and keeps one that is there', () => {
+      expect(planned().steps.map((x) => x.agent)).toEqual(['design', 'implement', 'code-review', 'build', 'code-review']);
+      expect(planned().steps.at(-1)).toEqual(CLOSING_REVIEW);
+      const closed = parseWorkflow({ steps: [steps[1], steps[2]] });
+      expect(typeof closed === 'string' ? closed : closed.steps).toHaveLength(2);
+    });
+
+    it('refuses plans that could not work, with a message the Planner can act on', () => {
+      expect(parseWorkflow(undefined)).toContain('workflow is required');
+      expect(parseWorkflow({ steps: [] })).toContain('at least one step');
+      expect(parseWorkflow({ steps: [{ agent: 'merge', title: 't', instructions: 'i' }] })).toContain('agent must be one of');
+      expect(parseWorkflow({ steps: [{ agent: 'build', title: ' ', instructions: 'i' }] })).toContain('needs a title');
+      expect(parseWorkflow({ steps: [{ agent: 'build', title: 't' }] })).toContain('needs instructions');
+      expect(parseWorkflow({ steps: [{ agent: 'design', title: 't', instructions: 'i' }] })).toContain('at least one implement or build step');
+      expect(parseWorkflow({ steps: [{ agent: 'design-review', title: 't', instructions: 'i' }, steps[1]] })).toContain('needs a design step before it');
+      expect(parseWorkflow({ steps: [steps[2], steps[1]] })).toContain('needs an implement or build step before it');
+      const many = Array.from({ length: MAX_STEPS }, () => steps[1]);
+      expect(parseWorkflow({ steps: many })).toContain(`at most ${MAX_STEPS} steps`);
+      expect(typeof parseWorkflow({ steps: [...many.slice(1), steps[2]] })).toBe('object');
+    });
+
+    it("is applied to the Planner's result, which needs a workflow only when it is done", () => {
+      expect(parseResult('planner', { outcome: 'done', summary: 's' })).toContain('workflow is required');
+      expect(parseResult('planner', { outcome: 'done', summary: 's', workflow: { steps: [steps[0]] } })).toContain('implement or build');
+      expect(typeof parseResult('planner', { outcome: 'done', summary: 's', workflow: { steps } })).toBe('object');
+      expect(typeof parseResult('planner', { outcome: 'needs_info', summary: 's', questions: ['Which store?'] })).toBe('object');
+      expect(JSON.stringify(schemaFor('planner'))).toContain('"workflow"');
+    });
+  });
+
+  describe('the state machine', () => {
+    it('plans at the plan stage, and at the workflow stage runs the current step or plans when there is none', () => {
+      expect(step([label.stage('plan')])).toEqual({ kind: 'agent', agent: 'planner', mode: 'normal' });
+      expect(nextStep(parseLabels([label.stage('workflow')]), true, 'implement')).toMatchObject({ agent: 'implement' });
+      expect(step([label.stage('workflow')])).toMatchObject({ agent: 'planner' });
+      expect(step([label.stage('workflow'), label.needsInfo])).toBeNull();
+      expect(describeStep({ kind: 'agent', agent: 'implement', mode: 'normal' }, 'workflow', flow(1))).toBe('Implement: Add the cache (step 2 of 5)');
+      expect(stepPriority({ kind: 'agent', agent: 'planner', mode: 'normal' })).toBe(3);
+    });
+
+    it('sends small tickets straight to the default workflow and plans the rest', () => {
+      expect(stageAfterClassify('xs', 'dynamic')).toBe('workflow');
+      expect(stageAfterClassify('s', 'dynamic')).toBe('workflow');
+      expect(stageAfterClassify('m', 'dynamic')).toBe('plan');
+      const small = planTransition(ctx({ shape: 'dynamic' }), { decision: 'accept', size: 's', reason: 'r' });
+      expect(small.add).toEqual([label.size('s'), label.stage('workflow')]);
+      expect(small).toMatchObject({ shape: 'dynamic', workflow: defaultWorkflow() });
+      expect(small.workflow!.steps.map((x) => x.agent)).toEqual(['build', 'code-review']);
+      const large = planTransition(ctx({ shape: 'dynamic' }), { decision: 'accept', size: 'l', reason: 'r', one_change: 'x' });
+      expect(large.add).toContain(label.stage('plan'));
+      expect(large.workflow).toBeNull(); // an earlier round's workflow is cleared until the Planner replaces it
+      expect(planTransition(ctx({ shape: 'staged' }), { decision: 'accept', size: 's', reason: 'r' })).not.toHaveProperty('workflow');
+    });
+  });
+
+  describe('transitions', () => {
+    it('the Planner stores the workflow, moves to the workflow stage and posts the steps', () => {
+      const plan = planTransition(ctx({ agent: 'planner', labels: [label.size('m'), label.stage('plan')], shape: 'dynamic', runId: 'plan-run' }), { outcome: 'done', summary: 'Design first.', workflow: { rationale: 'Risky invalidation.', steps: [...steps] } });
+      expect(plan.add).toEqual([label.stage('workflow')]);
+      expect(plan.remove).toEqual([label.stage('plan')]);
+      expect(plan.workflow).toEqual(flow(0));
+      expect(plan.publish).toBeUndefined();
+      expect(plan.comment).toContain('1. **Design**: Design the cache');
+      expect(plan.comment).toContain('5. **Code reviewer**: Review the whole change');
+      expect(plan.comment).toContain('Risky invalidation.');
+    });
+
+    it("the Planner's questions wait for the owner without pushing anything", () => {
+      const plan = planTransition(ctx({ agent: 'planner', labels: [label.stage('plan')], shape: 'dynamic' }), { outcome: 'needs_info', summary: 's', questions: ['Which store?'] });
+      expect(plan).toMatchObject({ add: [label.needsInfo], publish: false });
+    });
+
+    it('a work step pushes and moves the cursor, leaving the labels alone', () => {
+      const plan = planTransition(at(0), { outcome: 'done', summary: 'Wrote the design.' });
+      expect(plan).toMatchObject({ add: [], remove: [], publish: true });
+      expect(plan.handOff).toBeUndefined();
+      expect(plan.workflow).toMatchObject({ cursor: 1, history: [{ step: 0, runId: 'run-1', summary: 'Wrote the design.' }] });
+      expect(plan.comment).toContain('Finished step 1 of 5, Design the cache (Design).');
+      expect(plan.comment).toContain('docs/workshop/1-x.md');
+      expect(plan.comment).toContain('Next: step 2 of 5, Add the cache (Implementation).');
+    });
+
+    it('implement and build steps hand their summary off for the pull request', () => {
+      expect(planTransition(at(1), { outcome: 'done', summary: 'Built.' })).toMatchObject({ publish: true, handOff: true, workflow: { cursor: 2 } });
+      expect(planTransition(at(3), { outcome: 'done', summary: 'Built.' })).toMatchObject({ publish: true, handOff: true, workflow: { cursor: 4 } });
+    });
+
+    it('a review in the middle moves on when it finds nothing that qualifies, keeping the rework count without findings', () => {
+      const rework = { count: 1, findings: [finding()], handoffRunId: 'h0' };
+      const plan = planTransition(at(2, { rework, handoffRunId: 'h1' }), { outcome: 'done', summary: 'Fine.', findings: [finding({ severity: 'minor', consequence: '' })] });
+      expect(plan).toMatchObject({ add: [], remove: [], workflow: { cursor: 3 }, rework: { count: 1, findings: [] } });
+      expect(plan.openPr).toBeUndefined();
+      expect(plan.comment).toContain('**Minor**');
+    });
+
+    it('a review sends the ticket back to the latest build step, or to the design step when the design is at fault', () => {
+      const impl = planTransition(at(2, { handoffRunId: 'h1' }), { outcome: 'done', summary: 'Broken.', findings: [finding()] });
+      expect(impl).toMatchObject({ add: [], remove: [], rework: { count: 1, handoffRunId: 'h1' }, workflow: { cursor: 1, history: [{ step: 2, sentBackTo: 1 }] } });
+      expect(impl.comment).toContain('sends this ticket back to step 2 of 5, Add the cache (Implementation) (rework 1 of 3)');
+      expect(planTransition(at(2), { outcome: 'done', summary: 'Broken.', findings: [finding({ cause: 'design' })] }).workflow).toMatchObject({ cursor: 0 });
+      // The closing review goes back to the build step nearest to it.
+      expect(planTransition(at(4), { outcome: 'done', summary: 'Broken.', findings: [finding()] }).workflow).toMatchObject({ cursor: 3 });
+      expect(sendBackStep(flow(), 2, [finding()])).toBe(1);
+    });
+
+    it('the closing review opens the pull request and finishes the workflow', () => {
+      const plan = planTransition(at(4), { outcome: 'done', summary: 'Good.', findings: [] });
+      expect(plan.add).toEqual([label.stage('pr-review')]);
+      expect(plan.remove).toEqual([label.stage('workflow')]);
+      expect(plan).toMatchObject({ openPr: true, rework: null, workflow: { cursor: 5 } });
+    });
+
+    it('stops sending back after MAX_REWORKS or an unfixed repeat: a middle review moves on, the closing one flags the pull request', () => {
+      const used = { count: MAX_REWORKS, findings: [finding()], handoffRunId: 'h0' };
+      const middle = planTransition(at(2, { rework: used, handoffRunId: 'h1' }), { outcome: 'done', summary: 'Still broken.', findings: [finding()] });
+      expect(middle.workflow).toMatchObject({ cursor: 3 });
+      expect(middle.comment).toContain('still found severe problems');
+      const closing = planTransition(at(4, { rework: { ...used, count: 1 }, handoffRunId: 'h1' }), { outcome: 'done', summary: 'Still broken.', findings: [finding({ repeat: true })] });
+      expect(closing).toMatchObject({ openPr: true, flagged: true, workflow: { cursor: 5 } });
+    });
+
+    it('pushes to the default branch at the end when the repository has no pull requests', () => {
+      const plan = planTransition(at(4, { pushToDefault: true }), { outcome: 'done', summary: 'Good.', findings: [] });
+      expect(plan).toMatchObject({ merge: true, noPr: true, workflow: { cursor: 5 } });
+      expect(plan.add).toEqual([label.stage('merge')]);
+    });
+
+    it('a ticket moved to another stage by hand follows that stage, not the workflow', () => {
+      const labels = [label.size('m'), label.stage('implement')];
+      const plan = planTransition(ctx({ agent: 'implement', labels, shape: 'dynamic', workflow: flow(1) }), { outcome: 'done', summary: 'Built.' });
+      expect(plan.add).toEqual([label.stage('code-review')]);
+      expect(plan.workflow).toBeUndefined();
+    });
+
+    it("a rescued step's work goes back into the workflow after the Merge agent reconciles it", () => {
+      const rescue: Rescue = { branch: 'workshop/1-x-unmerged-abc', runId: 'r0', agent: 'implement', mode: 'normal', result: { outcome: 'done', summary: 'Built.' } };
+      const labels = [label.size('m'), label.stage('reconcile')];
+      const plan = planTransition(ctx({ agent: 'merge', labels, shape: 'dynamic', workflow: flow(1), rescue, runId: 'run-2' }), { outcome: 'done', summary: 'Merged.' });
+      expect(plan.add).toEqual([label.stage('workflow')]);
+      expect(plan.remove).toEqual([label.stage('reconcile')]);
+      expect(plan).toMatchObject({ handOff: true, clearRescue: true, workflow: { cursor: 2 } });
+    });
+  });
+
+  describe('prompts', () => {
+    const base = { mode: 'normal' as const, repo: 'me/app', base: 'main', branch: 'workshop/3-x', docPath: 'd.md', ticket: { number: 3, title: 'X', body: 'Do X', url: 'u', labels: [], size: null }, comments: [], omittedComments: 0, review: [], ui: false, media: [] };
+
+    it('tells a step where it is in the workflow, what earlier steps reported, and its own brief', () => {
+      const w = { ...flow(1), history: [{ step: 0, runId: 'r0', summary: 'Chose write-through invalidation.' }] };
+      const prompt = taskPrompt({ ...base, agent: 'implement', workflow: w });
+      expect(prompt).toContain('## Workflow for this ticket');
+      expect(prompt).toContain('1. Design: Design the cache\n   Its summary: Chose write-through invalidation.');
+      expect(prompt).toContain('2. Implementation: Add the cache **(this step)**');
+      expect(prompt).toContain('Why this shape: Risky invalidation.');
+      const task = prompt.split('## Your task')[1];
+      expect(task).toContain('Implement this ticket on branch');
+      expect(task).toContain('This is step 2 of 5 in the workflow above: Add the cache. Its brief:\n\nBuild it behind the flag.');
+      expect(task).toContain('Later steps build on yours');
+      expect(taskPrompt({ ...base, agent: 'build', workflow: flow(3) }).split('## Your task')[1]).toContain('your summary becomes the pull request description');
+    });
+
+    it('leaves the workflow out of a run that is not one of its steps', () => {
+      expect(taskPrompt({ ...base, agent: 'implement' })).not.toContain('Workflow for this ticket');
+    });
+
+    it('gives the Planner its task, and the requested changes when there is review feedback', () => {
+      expect(DEFAULT_PROMPTS.planner).toContain('simplest workflow');
+      expect(taskPrompt({ ...base, agent: 'planner' }).split('## Your task')[1]).toContain('Plan the workflow for this ticket');
+      const delta = taskPrompt({ ...base, agent: 'planner', review: [{ author: 'me', body: 'Rename it.' }] }).split('## Your task')[1];
+      expect(delta).toContain('plan only the work those changes need');
+      expect(protocolText({ branch: 'b', base: 'main', publishes: false })).toContain('Nothing you change or commit here is pushed');
+    });
   });
 });

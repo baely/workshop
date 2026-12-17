@@ -516,6 +516,13 @@ export const MIGRATIONS = [
   INSERT OR IGNORE INTO agent_classes (name, model, effort, billing, max_turns, timeout_min)
     SELECT 'build', model, effort, billing, max_turns, timeout_min FROM agent_classes WHERE name = 'implement';
   `,
+  `
+  -- Dynamic workflows: the steps planned for a ticket in the dynamic pipeline shape, and how far it has got.
+  ALTER TABLE tickets ADD COLUMN workflow TEXT; -- JSON TicketWorkflow; null until planned, and in the other shapes
+  -- The Planner starts with Design's model, effort and billing, and its own limits. Existing rows are untouched.
+  INSERT OR IGNORE INTO agent_classes (name, model, effort, billing, max_turns, timeout_min)
+    SELECT 'planner', model, effort, billing, 80, 30 FROM agent_classes WHERE name = 'design';
+  `,
 ];
 
 export let db: DatabaseSync;

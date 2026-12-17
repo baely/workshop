@@ -15,7 +15,7 @@ import { check, HttpError } from '../http/util.ts';
 import { sweepExpiredTokens } from '../http/tokens.ts';
 import { getSettings } from '../settings.ts';
 import { activeTaskRunId, createTask, deleteTask, getTask, type TaskRow } from '../tasks.ts';
-import { activeRunId, activeRunIds, blockersOf, vcsFor, getRepo, getTicket, isAllowedTicket, labelsOf, openTicketsSql, priorityGraph, setBypassLimits, setPrioritised, setPush, ticketInScope, type RepoRow, type TicketRow } from '../tickets.ts';
+import { activeRunId, activeRunIds, blockersOf, vcsFor, getRepo, getTicket, isAllowedTicket, labelsOf, openTicketsSql, priorityGraph, setBypassLimits, setPrioritised, setPush, stageKey, stepAgentOf, ticketInScope, workflowOf, type RepoRow, type TicketRow } from '../tickets.ts';
 import { agentSize, nextStep, parseLabels } from '../workflow/labels.ts';
 import { AGENT_INFO, TASK_AGENTS } from '../workflow/prompts.ts';
 import { allowanceBlock, apiCapBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, hostInSchedule, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, type ClockState, type HostLoad } from './gates.ts';
@@ -417,7 +417,7 @@ async function syncRepos(due: RepoRow[], track: boolean) {
 export function settleManual() {
   for (const t of all<TicketRow>('SELECT * FROM tickets WHERE push IS NOT NULL')) {
     const repo = getRepo(t.repo_id);
-    if (!repo?.enabled || !isAllowedTicket(t, repo) || !ticketInScope(t, repo) || pushEnded(t.push!, t.push_stage, labelsOf(t), t.state === 'open')) setPush(t, null);
+    if (!repo?.enabled || !isAllowedTicket(t, repo) || !ticketInScope(t, repo) || pushEnded(t.push!, t.push_stage, labelsOf(t), t.state === 'open', stageKey(labelsOf(t), workflowOf(t)))) setPush(t, null);
   }
   for (const t of all<TicketRow>("SELECT * FROM tickets WHERE prioritised = 1 AND state = 'closed'")) setPrioritised(t, false);
   for (const t of all<TicketRow>("SELECT * FROM tickets WHERE bypass_limits = 1 AND state = 'closed'")) setBypassLimits(t, false);
@@ -870,7 +870,7 @@ function ticketCandidates(s: Settings, now: number, opts: { ignoreMode?: boolean
   for (const t of rows) {
     const repo = repos.get(t.repo_id)!;
     if (!isAllowedTicket(t, repo) || !ticketInScope(t, repo) || active.has(t.id)) continue;
-    const step = nextStep(parseLabels(labelsOf(t)), true);
+    const step = nextStep(parseLabels(labelsOf(t)), true, stepAgentOf(t));
     if (!step) continue;
     if (step.kind === 'merge' && t.pr_status !== 'conflict') continue; // merged through the API, no agent needed
     const agent: AgentName = step.kind === 'merge' ? 'merge' : step.agent;

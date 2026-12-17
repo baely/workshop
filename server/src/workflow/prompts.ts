@@ -1,10 +1,12 @@
-import type { AgentName, ReworkOn, RunStatus, Size, TaskResult } from '../api-types.ts';
+import type { AgentName, ReworkOn, RunStatus, Size, TaskResult, TicketWorkflow } from '../api-types.ts';
 import { captionLine } from './media.ts';
+import { MAX_STEPS } from './plan.ts';
 import { MAX_NOTICED, MAX_PARTS, MIN_PARTS, type Rework, type SplitRule } from './schemas.ts';
 import { formatFindings } from './transitions.ts';
 
 export const AGENT_INFO: Record<AgentName, { label: string; description: string; maxTurns: number; timeoutMin: number }> = {
   classifier: { label: 'Classifier', description: 'Sizes new tickets XS–XL, or declines them.', maxTurns: 40, timeoutMin: 20 },
+  planner: { label: 'Planner', description: "Plans each ticket's workflow in a repository with the dynamic pipeline shape: which agents run, in what order, and what each one does.", maxTurns: 80, timeoutMin: 30 },
   design: { label: 'Design', description: 'Writes a design doc on the branch for M, L and XL tickets.', maxTurns: 100, timeoutMin: 60 },
   'design-review': { label: 'Design adversary', description: 'Attacks the design for L and XL tickets and revises it.', maxTurns: 80, timeoutMin: 45 },
   implement: { label: 'Implementation', description: 'Implements the ticket with tests; the Code reviewer checks it before Workshop opens the PR.', maxTurns: 300, timeoutMin: 180 },
@@ -41,6 +43,27 @@ export const DEFAULT_PROMPTS: Record<AgentName, string> = {
 7. When accepting, list in capabilities what the Implementation agent needs to test the change: "browser" when it changes a web UI that should be checked in a browser or shown in a screenshot. Leave it empty otherwise, since the browser image is large. In delta mode, list what the whole ticket needs, not only the requested changes. Also set ui to true when the ticket changes what a user sees, or is a bug best looked into by running the app (a layout or rendering bug, say): Design and Design adversary then get a browser.
 
 In delta mode, changes were requested on an existing pull request: size only the requested changes, relative to what is already on the branch.`,
+
+  planner: `You are the Planner. Decide how this ticket gets built: which agents work on it, in what order, and what each one is asked to do. You plan; you don't build.
+
+Read the ticket, its comments and the repository until you understand what the change involves and where it is risky. Read only: don't edit files or commit. Then return a workflow: an ordered list of steps that Workshop runs one at a time on the ticket's branch, each in a fresh session.
+
+The agents you can use:
+- design: writes or revises a design doc on the branch. Worth a step when the change involves a real choice between approaches, changes data, interfaces or behaviour others rely on, or spans enough of the code that the reasoning would be hard to recover from the diff.
+- design-review: attacks the design and revises it. Worth a step only when a wrong design would be expensive: migrations, security, concurrency, public interfaces.
+- implement: implements against a design doc or precise instructions, with tests.
+- build: takes a change from intent to tested commits in one session, deciding for itself whether a design doc is warranted. The right choice when one session can hold the whole change in its head.
+- code-review: reads the diff, runs the checks and reports findings; it changes nothing. Findings at or above the repository's threshold send the ticket back to the latest design step (when the design is at fault) or the latest implement or build step before the review, and the steps after it run again.
+
+How to plan:
+- Use the simplest workflow that will work. Most tickets need one build step and the closing review. Every extra step costs a fresh session that has to rebuild its understanding, so add one only when you can say what it buys.
+- Steps share nothing but the branch, the ticket and each other's summaries. Decisions made in one session are invisible to the next unless they are in a commit, the design doc or the summary. So don't split work whose parts depend on unstated decisions: keep it in one step, or put the decisions in a design step first.
+- Split the building into several steps only along seams where each step leaves the tests passing and the next can start from the code alone (a schema change, then the feature on top of it).
+- Write each step's instructions as a brief for someone who has not read your reasoning: the objective, what the step must leave behind, where its work stops, and what to watch for in this codebase. Name files and interfaces where you know them. Don't restate the ticket.
+- A code-review step in the middle is worth it when a specific risk should be checked before more is built on it; say what it should look at. Workshop always ends the workflow with a review of the whole change and adds one if you leave it out, so don't spend a step on a second general review.
+- At most ${MAX_STEPS} steps, the closing review included.
+
+If a decision only the owner can make changes the shape of the work, return needs_info with each question, the options and your recommendation. In your summary say in a sentence or two what the workflow does; put why it has this shape in the workflow's rationale.`,
 
   design: `You are the Design agent. Write an implementation design that another agent will follow.
 
@@ -198,6 +221,39 @@ export interface TaskContext {
   reworkOn?: ReworkOn;
   /** Classifier only: whether the ticket may be broken into smaller ones, and whether it has to be. */
   split?: SplitRule;
+  /** The ticket's workflow, when this run is its current step (the dynamic shape). */
+  workflow?: TicketWorkflow;
+}
+
+/** The latest summary each earlier step left, for the step that runs now. */
+function workflowSection(w: TicketWorkflow): string[] {
+  const latest = new Map(w.history.map((h) => [h.step, h]));
+  const lines = w.steps.map((s, i) => {
+    const mark = i === w.cursor ? ' **(this step)**' : '';
+    const done = i < w.cursor && latest.get(i) ? `\n   Its summary: ${latest.get(i)!.summary.replace(/\s+/g, ' ').slice(0, 1200)}` : '';
+    return `${i + 1}. ${AGENT_INFO[s.agent].label}: ${s.title}${mark}${done}`;
+  });
+  return [
+    '',
+    '## Workflow for this ticket',
+    '',
+    'Workshop planned these steps for this ticket and runs them in order, each in a fresh session on the same branch. You are one step: do yours fully, and leave the later steps to the agents that run them.',
+    '',
+    ...lines,
+    ...(w.rationale ? ['', `Why this shape: ${w.rationale}`] : []),
+  ];
+}
+
+/** What the current workflow step adds to the agent's usual task line. */
+function stepLine(w: TicketWorkflow): string {
+  const step = w.steps[w.cursor];
+  const building = step.agent === 'implement' || step.agent === 'build';
+  const later = w.steps.slice(w.cursor + 1).some((s) => s.agent === 'implement' || s.agent === 'build');
+  return [
+    `\n\nThis is step ${w.cursor + 1} of ${w.steps.length} in the workflow above: ${step.title}. Its brief:\n\n${step.instructions}`,
+    building && later ? '\n\nLater steps build on yours: leave the tests passing, and say in your summary what you decided that they need to know.' : '',
+    building && !later ? '\n\nYours is the last step that changes the code, so your summary becomes the pull request description: describe the whole change on the branch, earlier steps included.' : '',
+  ].join('');
 }
 
 /** The agents that see the findings of a code review that sent the ticket back. */
@@ -207,7 +263,7 @@ const SCREENSHOTS =
 const REWORK_AGENTS: AgentName[] = ['design', 'design-review', 'implement', 'build', 'code-review'];
 
 /** Whether an agent's run pushes its commits. */
-export const publishes = (agent: AgentName) => agent !== 'code-review';
+export const publishes = (agent: AgentName) => agent !== 'code-review' && agent !== 'planner';
 
 const MAX_OPEN_TICKETS = 30;
 const MAX_OPEN_BODY = 600;
@@ -247,6 +303,12 @@ function taskLine(c: TaskContext): string {
           : '';
       return base + blocked + splitLine(c.split);
     }
+    case 'planner':
+      return [
+        'Plan the workflow for this ticket and return it. Change nothing in the repository.',
+        reviewed ? `Changes were requested on the pull request (see the review feedback above): plan only the work those changes need, on top of what is already on branch \`${c.branch}\` (compare with \`git diff origin/${c.base}...HEAD\`).` : '',
+        `If a step writes a design doc, its path is \`${c.docPath}\`.`,
+      ].filter(Boolean).join(' ');
     case 'design':
       return [
         reviewed ? `Revise the design at \`${c.docPath}\` to cover the review feedback above, and commit it.` : '',
@@ -342,7 +404,8 @@ export function taskPrompt(c: TaskContext): string {
     '',
     'This folder is shared by every agent working on this ticket. Open an image with the Read tool. To add images, write them straight into `/work/media/` (no subfolders; PNG, JPEG, GIF or WebP; 10 MB each) and list each file you add in the result\'s `media` field with a caption saying what it shows (a sentence is usually enough; up to 1000 characters, line breaks allowed, when the image needs explaining). Files anywhere else are lost when you finish, and deleting a file here does not remove it from the store.',
   );
-  parts.push('', '## Your task', taskLine(c));
+  if (c.workflow) parts.push(...workflowSection(c.workflow));
+  parts.push('', '## Your task', taskLine(c) + (c.workflow ? stepLine(c.workflow) : ''));
   return parts.join('\n');
 }
 

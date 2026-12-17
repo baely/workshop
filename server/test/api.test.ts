@@ -402,11 +402,11 @@ describe('pipeline shapes', () => {
     expect(res.body.error).toBe('Range must be 24h, 7d, 30d, 90d or all.');
   });
 
-  it('answers staged then build, with the retention period', async () => {
+  it('answers staged, build then dynamic, with the retention period', async () => {
     const res = await request(app).get('/api/pipeline-shapes').set('cookie', cookie);
     expect(res.status).toBe(200);
     expect(res.body.range).toBe('30d');
-    expect(res.body.shapes.map((s: { shape: string }) => s.shape)).toEqual(['staged', 'build']);
+    expect(res.body.shapes.map((s: { shape: string }) => s.shape)).toEqual(['staged', 'build', 'dynamic']);
     expect(res.body.retentionDays).toEqual(expect.any(Number));
   });
 });
@@ -831,8 +831,12 @@ describe('pipeline shape', () => {
     for (const bad of ['sometimes', 3, null]) {
       const res = await put({ pipelineShape: bad, priority: 4 });
       expect(res.status).toBe(400);
-      expect(res.body.error).toBe('Choose staged or build for "Pipeline shape".');
+      expect(res.body.error).toBe('Choose staged, build or dynamic for "Pipeline shape".');
     }
+    const dynamic = await put({ pipelineShape: 'dynamic' });
+    expect(dynamic.body.pipelineShape).toBe('dynamic');
+    expect(fakeTickets.ensureLabels.mock.calls.at(-1)![1].map((l: { name: string }) => l.name)).toEqual(expect.arrayContaining(['workshop/stage:plan', 'workshop/stage:workflow']));
+    await put({ pipelineShape: 'build' });
     expect(one('SELECT pipeline_shape, priority FROM repos WHERE id = ?', id)).toEqual({ pipeline_shape: 'build', priority: 0 });
   });
 

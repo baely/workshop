@@ -1,7 +1,8 @@
-import type { AgentName, RunStatus, RunView, Stage, TaskSummary, TicketView } from '../../server/src/api-types.ts';
+import type { AgentName, PipelineShape, RunStatus, RunView, Stage, TaskSummary, TicketView } from '../../server/src/api-types.ts';
 
 export const AGENT_LABEL: Record<AgentName, string> = {
   classifier: 'Classifier',
+  planner: 'Planner',
   design: 'Design',
   'design-review': 'Design adversary',
   implement: 'Implementation',
@@ -36,6 +37,8 @@ export function taskState(t: Pick<TaskSummary, 'closed' | 'latest'>): { label: s
 }
 
 export const STAGE_TEXT: Record<Stage, string> = {
+  plan: 'Plan the workflow',
+  workflow: 'Workflow',
   design: 'Design',
   'design-review': 'Design review',
   implement: 'Implementation',
@@ -46,6 +49,9 @@ export const STAGE_TEXT: Record<Stage, string> = {
   reclassify: 'Re-classify changes',
   reconcile: 'Reconcile pushed work',
 };
+
+/** How a repository builds its tickets, as the ticket page and the Usage page name it. */
+export const SHAPE_TEXT: Record<PipelineShape, string> = { staged: 'Staged', build: 'Single Build agent', dynamic: 'Dynamic workflow' };
 
 export const RUN_STATUS: Record<RunStatus, { label: string; tone: Tone }> = {
   queued: { label: 'Queued', tone: 'idle' },

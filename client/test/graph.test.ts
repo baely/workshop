@@ -4,6 +4,7 @@ import { ticketStatus } from '../src/format.ts';
 import { clip, layoutGraph, NODE_H, nodeStatus } from '../src/graph.ts';
 
 const view = (over: Partial<TicketView> = {}): TicketView => ({
+  workflow: null,
   id: 1,
   repo: 'me/app',
   number: 1,

@@ -109,13 +109,48 @@ export type RepoAuthors = 'yours' | 'selected' | 'any';
 /** The lowest code review severity that sends a ticket back for rework. */
 export type ReworkOn = 'severe' | 'moderate' | 'minor';
 
-/** How a ticket is built: in stages (design, then implementation) or by one Build agent. */
-export type PipelineShape = 'staged' | 'build';
+/** How a ticket is built: in stages (design, then implementation), by one Build agent, or through a workflow planned for the ticket. */
+export type PipelineShape = 'staged' | 'build' | 'dynamic';
+
+/** The agents a ticket's workflow may use for a step. */
+export type WorkflowAgent = 'design' | 'design-review' | 'implement' | 'build' | 'code-review';
+
+/** One step of a ticket's workflow: an agent, and what it does in this step. */
+export interface WorkflowStep {
+  agent: WorkflowAgent;
+  /** The step in a few words. */
+  title: string;
+  /** What this step has to do, written for an agent that sees only the ticket, the branch and the earlier steps' summaries. */
+  instructions: string;
+}
+
+/** A finished run of a workflow step. */
+export interface WorkflowStepResult {
+  /** The step's position in `steps`, from 0. */
+  step: number;
+  runId: string;
+  summary: string;
+  /** A code review step that sent the ticket back: the step it went back to. */
+  sentBackTo?: number;
+}
+
+/** `tickets.workflow`: the steps planned for a ticket in the dynamic shape, and how far it has got. */
+export interface TicketWorkflow {
+  steps: WorkflowStep[];
+  /** Why the workflow has this shape. */
+  rationale: string;
+  /** The step that runs next, from 0; `steps.length` once the workflow has finished. */
+  cursor: number;
+  /** The Planner's run, or null for the workflow Workshop gives a small ticket without planning. */
+  plannedBy: string | null;
+  /** Finished step runs, oldest first. */
+  history: WorkflowStepResult[];
+}
 
 /** When the Design adversary reviews a design: L and XL tickets, only tickets labelled workshop/adversary, or never. A labelled ticket always gets it unless it's off. */
 export type DesignAdversary = 'large' | 'label' | 'off';
 
-export type AgentName = 'classifier' | 'design' | 'design-review' | 'implement' | 'build' | 'code-review' | 'merge' | 'task';
+export type AgentName = 'classifier' | 'planner' | 'design' | 'design-review' | 'implement' | 'build' | 'code-review' | 'merge' | 'task';
 export type Billing = 'subscription' | 'api';
 /** How big a container an agent gets. A host may keep separate slots and limits for small and large ones. */
 export type AgentSize = 'small' | 'standard' | 'large';
@@ -156,7 +191,7 @@ export interface ModelOption {
 }
 
 export type Size = 'xs' | 's' | 'm' | 'l' | 'xl';
-export type Stage = 'design' | 'design-review' | 'implement' | 'build' | 'code-review' | 'pr-review' | 'merge' | 'reclassify' | 'reconcile';
+export type Stage = 'plan' | 'workflow' | 'design' | 'design-review' | 'implement' | 'build' | 'code-review' | 'pr-review' | 'merge' | 'reclassify' | 'reconcile';
 
 /** Fields of a ticket's state to change by hand; fields left out stay as they are. */
 export interface TicketStatePatch {
@@ -192,6 +227,8 @@ export interface TicketView {
   size: Size | null;
   /** How this ticket is built, fixed when it was classified; null until then. */
   pipelineShape: PipelineShape | null;
+  /** The ticket's workflow in the dynamic shape; null otherwise, and until it is planned. */
+  workflow: TicketWorkflow | null;
   stage: Stage | null;
   needsInfo: boolean;
   skipped: boolean;
@@ -795,7 +832,7 @@ export interface ShapeStats {
 export interface PipelineShapeStats {
   range: UsageRange;
   retentionDays: number;
-  /** staged, then build. */
+  /** staged, build, then dynamic. */
   shapes: ShapeStats[];
 }
 

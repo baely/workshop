@@ -258,7 +258,7 @@ export function stepPriority(step: Step): number {
   if (step.agent === 'merge') return 0;
   if (step.agent === 'implement' || step.agent === 'code-review' || step.mode === 'delta') return 1;
   if (step.agent === 'design-review') return 2;
-  if (step.agent === 'design' || step.agent === 'build') return 3;
+  if (step.agent === 'design' || step.agent === 'build' || step.agent === 'planner') return 3;
   return 4;
 }
 
@@ -266,10 +266,11 @@ export function stepPriority(step: Step): number {
  * Whether a hand push is finished. Both kinds end where Workshop would wait for you anyway
  * (review, a question, skip, failed, closed); a stage push also ends once the stage changes.
  */
-export function pushEnded(push: Push, pushStage: string | null, labels: string[], open: boolean): boolean {
+export function pushEnded(push: Push, pushStage: string | null, labels: string[], open: boolean, stage: string = parseLabels(labels).stage ?? 'new'): boolean {
   const state = parseLabels(labels);
   if (!nextStep(state, open)) return true;
-  return push === 'stage' && (state.stage ?? 'new') !== pushStage;
+  // `stage` is the ticket's stage key now: for a workflow it names the step, so a stage push ends after one step.
+  return push === 'stage' && stage !== pushStage;
 }
 
 /** Why a push can't start on this ticket, or null. */

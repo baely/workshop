@@ -1,7 +1,8 @@
-import type { AgentName, Finding, Size } from '../api-types.ts';
+import type { AgentName, Finding, Size, WorkflowStep } from '../api-types.ts';
 
 export type { Finding };
 import { CAPABILITIES, SIZES, type Capability } from './labels.ts';
+import { MAX_STEPS, MAX_STEP_INSTRUCTIONS, MAX_STEP_TITLE, parseWorkflow, WORKFLOW_AGENTS } from './plan.ts';
 
 /** One of the smaller tickets a large ticket is broken into. */
 export interface Part {
@@ -92,7 +93,12 @@ export interface ReviewResult extends WorkResult {
   findings?: Finding[];
 }
 
-export type AgentResult = ClassifierResult | WorkResult | ReviewResult;
+/** The Planner's result: the workflow for the ticket, as data Workshop checks before running it (done only). */
+export interface PlannerResult extends WorkResult {
+  workflow?: { rationale?: string; steps: WorkflowStep[] };
+}
+
+export type AgentResult = ClassifierResult | WorkResult | ReviewResult | PlannerResult;
 
 /** `tickets.rework`: automatic reworks this review round, and the findings to fix. */
 export interface Rework {
@@ -213,6 +219,46 @@ const REVIEW_SCHEMA = {
   required: [...WORK_SCHEMA.required, 'findings'],
 };
 
+const PLANNER_SCHEMA = {
+  type: 'object',
+  properties: {
+    outcome: WORK_SCHEMA.properties.outcome,
+    summary: { type: 'string', description: 'One or two sentences on the plan. Posted to the ticket with the steps.' },
+    questions,
+    workflow: {
+      type: 'object',
+      description: 'Required when outcome is done: the steps Workshop runs for this ticket, in order, one at a time.',
+      properties: {
+        rationale: { type: 'string', description: 'Why the workflow has this shape: what you added or left out, and why. A few sentences.' },
+        steps: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_STEPS,
+          description: `1 to ${MAX_STEPS} steps. At least one implement or build step. Workshop adds a closing code-review step when the last step isn't one.`,
+          items: {
+            type: 'object',
+            properties: {
+              agent: { type: 'string', enum: WORKFLOW_AGENTS, description: 'The agent that runs the step.' },
+              title: { type: 'string', maxLength: MAX_STEP_TITLE, description: 'The step in a few words.' },
+              instructions: {
+                type: 'string',
+                maxLength: MAX_STEP_INSTRUCTIONS,
+                description: "The step's brief: its objective, what it must leave behind (files, commits, a passing suite), where its work stops, and what to pay attention to. The agent sees the ticket, the branch and earlier steps' summaries, nothing of your reasoning.",
+              },
+            },
+            required: ['agent', 'title', 'instructions'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['steps'],
+      additionalProperties: false,
+    },
+  },
+  required: ['outcome', 'summary'],
+  additionalProperties: false,
+};
+
 /** A task run's result: the work result without media (tasks have no media store), and with nothing about tickets. */
 const TASK_SCHEMA = {
   ...WORK_SCHEMA,
@@ -284,7 +330,7 @@ const RAISE_BLOCKERS_SCHEMA = {
   },
 };
 
-const SCHEMAS: Partial<Record<AgentName, { properties: object }>> = { classifier: CLASSIFIER_SCHEMA, 'code-review': REVIEW_SCHEMA };
+const SCHEMAS: Partial<Record<AgentName, { properties: object }>> = { classifier: CLASSIFIER_SCHEMA, planner: PLANNER_SCHEMA, 'code-review': REVIEW_SCHEMA };
 
 /**
  * With `noticed`, every agent but the Classifier may also report work outside its ticket. With `blockers`, the
@@ -399,6 +445,10 @@ export function parseResult(agent: AgentName, value: unknown, split: SplitRule =
   if (v.blocked_by !== undefined && !isNumberList(v.blocked_by)) return 'blocked_by must be a list of ticket numbers.';
   if (v.outcome === 'blocked' && !(v.blocked_by as number[] | undefined)?.length && !(v.raise_blockers as Noticed[] | undefined)?.length) {
     return 'blocked requires blocked_by (open ticket numbers) or raise_blockers (new prerequisite tickets).';
+  }
+  if (agent === 'planner' && v.outcome === 'done') {
+    const planned = parseWorkflow(v.workflow);
+    if (typeof planned === 'string') return planned;
   }
   if (agent === 'code-review' && (v.outcome === 'done' || v.findings !== undefined) && !(Array.isArray(v.findings) && v.findings.every(isFinding))) {
     return 'findings must be a list of { severity, cause, title, detail, evidence, fix, consequence }, with severity severe, moderate or minor and cause design or implementation.';

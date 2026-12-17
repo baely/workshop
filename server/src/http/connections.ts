@@ -365,7 +365,7 @@ connectionsRouter.put('/repos/:id', async (req, res) => {
   if (mergeWithoutReview !== undefined) check(typeof mergeWithoutReview === 'boolean', 'Say whether to merge without review.');
   if (raiseTickets !== undefined) check(typeof raiseTickets === 'boolean', 'Say whether agents may open tickets.');
   if (pushToDefault !== undefined) check(typeof pushToDefault === 'boolean', 'Say whether to push to the default branch.');
-  if (pipelineShape !== undefined) check(pipelineShape === 'staged' || pipelineShape === 'build', 'Choose staged or build for "Pipeline shape".');
+  if (pipelineShape !== undefined) check(pipelineShape === 'staged' || pipelineShape === 'build' || pipelineShape === 'dynamic', 'Choose staged, build or dynamic for "Pipeline shape".');
   if (designAdversary !== undefined) check(['large', 'label', 'off'].includes(designAdversary), 'Choose large, label or off for "Design adversary".');
   if (reworkOn !== undefined) check(['severe', 'moderate', 'minor'].includes(reworkOn), 'Choose severe, moderate or minor for "Send back for rework on".');
   if (authors !== undefined) check(authors === 'yours' || authors === 'selected' || authors === 'any', 'Choose your ticket authors, selected people or anyone.');
@@ -431,7 +431,7 @@ connectionsRouter.put('/repos/:id', async (req, res) => {
     run('UPDATE repos SET design_adversary = ? WHERE id = ?', designAdversary, repo.id);
   }
   // Repositories turned on before the build stage existed don't have its label yet.
-  if (pipelineShape === 'build' && repo.enabled && enabled !== false) await sourceFor(repo).ensureLabels(repoRef(repo), LABEL_DEFS);
+  if ((pipelineShape === 'build' || pipelineShape === 'dynamic') && repo.enabled && enabled !== false) await sourceFor(repo).ensureLabels(repoRef(repo), LABEL_DEFS);
   if (pipelineShape !== undefined) run('UPDATE repos SET pipeline_shape = ? WHERE id = ?', pipelineShape, repo.id);
   if (reworkOn !== undefined) run('UPDATE repos SET rework_on = ? WHERE id = ?', reworkOn, repo.id);
   const authorsChanged = (authors !== undefined && authors !== repo.authors) || (selectedAuthors !== undefined && JSON.stringify(selectedAuthors) !== repo.selected_authors);

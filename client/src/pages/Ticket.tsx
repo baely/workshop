@@ -1,11 +1,11 @@
 import { useCallback, useState } from 'react';
 import { Link, useParams } from 'react-router';
-import type { MediaItem, RunView, TicketLifecycle, TicketRefView } from '../../../server/src/api-types.ts';
+import type { MediaItem, RunView, TicketLifecycle, TicketRefView, TicketWorkflow } from '../../../server/src/api-types.ts';
 import { useApi, useNow } from '../api.ts';
 import { Gallery, plainClick } from '../components/Gallery.tsx';
 import { Markdown } from '../components/Markdown.tsx';
 import { ErrorNote, Panel, Status } from '../components/ui.tsx';
-import { AGENT_LABEL, clock, duration, runStatus, STAGE_TEXT } from '../format.ts';
+import { AGENT_LABEL, clock, duration, runStatus, SHAPE_TEXT, STAGE_TEXT } from '../format.ts';
 import { PrioritisedForTag, TicketStatus } from './Tickets.tsx';
 
 const stageText = (r: RunView) => AGENT_LABEL[r.agent] + (r.mode === 'delta' ? ', requested changes' : '') + (r.attempt > 1 ? `, attempt ${r.attempt}` : '');
@@ -48,6 +48,41 @@ function Thumbs({ items }: { items: MediaItem[] }) {
   );
 }
 
+/** The steps planned for a dynamic ticket, with where it has got to. */
+function Workflow({ workflow: w, active }: { workflow: TicketWorkflow; active: boolean }) {
+  const sentBack = w.history.filter((h) => h.sentBackTo !== undefined).length;
+  return (
+    <Panel title="Workflow">
+      <div className="panel-body stack" style={{ gap: 8 }}>
+        <p className="small muted">
+          {w.plannedBy ? <Link to={`/runs/${w.plannedBy}`}>Planned by the Planner</Link> : 'A small ticket, so Workshop skipped planning'}
+          {w.rationale ? `: ${w.rationale}` : '.'}
+          {sentBack > 0 && ` A review sent it back ${sentBack === 1 ? 'once' : `${sentBack} times`}.`}
+        </p>
+        <ol className="list">
+          {w.steps.map((s, i) => {
+            const done = i < w.cursor;
+            const current = active && i === w.cursor;
+            return (
+              <li key={i} className="stack" style={{ gap: 2 }}>
+                <div className="spread">
+                  <span>
+                    {i + 1}. <strong>{AGENT_LABEL[s.agent]}</strong>: {s.title}
+                  </span>
+                  <Status tone={done ? 'ok' : current ? 'running' : 'idle'}>{done ? 'Done' : current ? 'Next' : 'Waiting'}</Status>
+                </div>
+                <span className="small muted clamp" title={s.instructions}>
+                  {s.instructions}
+                </span>
+              </li>
+            );
+          })}
+        </ol>
+      </div>
+    </Panel>
+  );
+}
+
 export function Ticket() {
   const { id } = useParams();
   const { data, error } = useApi<TicketLifecycle>(`/tickets/${id}`, ['tickets', 'runs', 'activity', 'media']);
@@ -69,7 +104,7 @@ export function Ticket() {
         <div className="row small">
           <span className="tag">{t.stage ? STAGE_TEXT[t.stage] : 'To classify'}</span>
           {t.size && <span className="tag">{t.size.toUpperCase()}</span>}
-          {t.pipelineShape && <span className="tag">{t.pipelineShape === 'build' ? 'Single Build agent' : 'Staged'}</span>}
+          {t.pipelineShape && <span className="tag">{SHAPE_TEXT[t.pipelineShape]}</span>}
           {t.prioritised && <span className="tag">Prioritised</span>}
           <PrioritisedForTag t={t} />
           {t.bypassLimits && <span className="tag">Ignores limits</span>}
@@ -93,6 +128,7 @@ export function Ticket() {
           </p>
         )}
       </div>
+      {t.workflow && <Workflow workflow={t.workflow} active={t.stage === 'workflow'} />}
       <Panel title="Lifecycle">
         {runs.length || loose.length ? (
           <ol className="list lifecycle">

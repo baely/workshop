@@ -27,6 +27,7 @@ export interface AgentRow {
 // The split suggested in the requirements; applied when the first Claude connection is added.
 const SUGGESTED_MODELS: Record<AgentName, string> = {
   classifier: 'claude-haiku-5-5',
+  planner: 'claude-opus-5-5',
   design: 'claude-opus-5-5',
   'design-review': 'claude-opus-5-5',
   implement: 'claude-sonnet-5-5',

@@ -75,7 +75,7 @@ beforeAll(() => {
 describe('pipelineShapeStats', () => {
   it('sums merged PRs and cost per shape, leaving out rejected tickets and ones outside the range', () => {
     const { shapes } = pipelineShapeStats('7d', NOW);
-    expect(shapes.map((s) => s.shape)).toEqual(['staged', 'build']);
+    expect(shapes.map((s) => s.shape)).toEqual(['staged', 'build', 'dynamic']);
     const [staged, build] = shapes;
     expect(staged).toMatchObject({ tickets: 2, mergedPrs: 1, costUsd: 10, costPerMergedPr: 10 });
     expect(build).toMatchObject({ tickets: 3, mergedPrs: 2, costUsd: 12, costPerMergedPr: 6 });

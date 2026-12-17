@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Workshop: a self-hosted service that works through GitHub issues with Claude Code agents running in Docker containers, tracking each ticket's state with `workshop/*` labels. Read [README.md](README.md) for what it does, and [docs/design/architecture.md](docs/design/architecture.md) and [docs/design/workflow.md](docs/design/workflow.md) for why it's built this way. Component notes: [server/AGENTS.md](server/AGENTS.md), [client/AGENTS.md](client/AGENTS.md).
+Workshop: a self-hosted service that works through GitHub issues with Claude Code agents running in Docker containers, tracking each ticket's state with `workshop/*` labels. Read [README.md](README.md) for what it does, and [docs/design/architecture.md](docs/design/architecture.md) and [docs/design/workflow.md](docs/design/workflow.md) for why it's built this way ([docs/design/dynamic-workflows.md](docs/design/dynamic-workflows.md) for the `dynamic` pipeline shape). Component notes: [server/AGENTS.md](server/AGENTS.md), [client/AGENTS.md](client/AGENTS.md).
 
 ## Layout
 
