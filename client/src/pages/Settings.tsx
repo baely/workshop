@@ -3,6 +3,7 @@ import type { ApiTokenView, NewApiToken, Settings, TicketOrder } from '../../../
 import { TOKEN_LIFETIMES } from '../access.ts';
 import { api, useApi, useNow } from '../api.ts';
 import { ErrorNote, Panel } from '../components/ui.tsx';
+import { setNewInterface } from '../interface.ts';
 import { ago, clock } from '../format.ts';
 import { DAYS, ZONES } from '../host-schedule.ts';
 
@@ -222,6 +223,14 @@ export function SettingsPage() {
       </div>
     </form>
     <ApiTokens />
+      <Panel title="Interface">
+        <div className="panel-body row">
+          <button type="button" onClick={() => setNewInterface(true)}>
+            Try the new interface
+          </button>
+          <span className="small muted">A redesigned layout and a black, white and blue theme, for this browser only. Switch back under Settings there.</span>
+        </div>
+      </Panel>
     </div>
   );
 }
